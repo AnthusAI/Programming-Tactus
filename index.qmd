@@ -22,7 +22,8 @@ This book is for developers who:
 - **Part V: Human-in-the-Loop** documents HITL primitives and omnichannel deployment
 - **Part VI: Testing and Evaluation** provides complete reference for BDD and evaluations
 - **Part VII: Production** covers configuration, cost optimization, and deployment
-- **Part VIII: Advanced Topics** explores context engineering, the model primitive, and self-evolution patterns
+- **Part VIII: Policy and Safety** covers Dogwood policy, the operator's policy layer, and the Lua sandbox beneath them
+- **Part IX: Advanced Topics** explores context engineering, the model primitive, and self-evolution patterns
 
 ## Using This Book
 

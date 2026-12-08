@@ -1,8 +1,8 @@
 tactus_repo: AnthusAI/Tactus
 tactus_ref: main
-tactus_commit: 310a5a5e07028257b04811d5a8e8e1fca2d34d90
-tactus_commit_short: 310a5a5e0702
-tactus_describe: v0.27.0-2-g310a5a5
-tactus_version_tag: v0.27.0
-tactus_version: 0.27.0
-tactus_recorded_at: 2026-01-11T23:53:36Z
+tactus_commit: 11fd66572db0b2cc98877870a17c057e842edb97
+tactus_commit_short: 11fd66572db0
+tactus_describe: v0.54.0
+tactus_version_tag: v0.54.0
+tactus_version: 0.54.0
+tactus_recorded_at: 2026-12-08T17:00:00Z

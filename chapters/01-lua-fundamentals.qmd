@@ -8,3 +8,16 @@
 - Functions and closures
 - String manipulation
 - What's NOT available (sandboxed features)
+
+## What Is Not Available
+
+Procedure code runs in a sandbox that hands it only what Tactus provides. These are removed from the environment:
+
+- the `python` global that lupa provides, and everything on it
+- `io`, the real `os` (a safe `os` with `os.date` and similar functions is provided), `load`, `loadfile`, `dofile`, `string.dump` and `package.loadlib`
+- every `debug` function except `debug.getinfo`
+- precompiled Lua bytecode and C modules
+
+Values that come back from Python arrive as plain Lua tables, and lists become **1-based** arrays like every other Lua array, so `items[1]` is the first item. Attributes of Python objects are readable only when the object's class lists them, and nothing can be assigned to a Python object.
+
+See [Policy](26-policy.qmd) for the full list, the resource limits, and how policy decides which of the remaining actions a procedure may take.

@@ -4,7 +4,9 @@ This chapter covers file operations in Tactus, from basic file reading and writi
 
 ## In-Sandbox File Operations
 
-Tactus procedures run inside Docker containers by default. The container filesystem is ephemeral—files created during execution are destroyed when the container exits, unless they're written to mounted volumes.
+Where a procedure runs depends on how Tactus is started. `tactus run` uses the Docker sandbox unless you pass `--no-sandbox` or set `sandbox.enabled: false`; the IDE uses Docker when it is available and otherwise runs on the host; and an application that embeds Tactus through `TactusRuntime` never starts a container. The `/workspace` paths and volume mounts in this chapter apply when a procedure runs in the container. In a container the filesystem is ephemeral: files created during execution are destroyed when the container exits, unless they're written to mounted volumes. Without a container, file operations use the paths as written, relative to the procedure's folder.
+
+Whether or not a container is used, a procedure's `Policy` block and the operator's policy can govern file access: every read is a `file.read` action and every write a `file.write` action, decided before it happens (see [Policy](26-policy.qmd)).
 
 ### Basic File Operations
 
@@ -105,7 +107,7 @@ File.write("/workspace/results.csv", output_csv)
 ```
 
 **This is safe because:**
-- **Container isolation**: Procedure can only access the mounted project directory, not your entire filesystem
+- **Container isolation**: In the Docker sandbox, a procedure can only access the mounted project directory, not your entire filesystem
 - **Git version control**: All changes are tracked and easily reviewed with `git diff`
 - **Project scope**: Only the current project is exposed, not home directory or system files
 
@@ -388,7 +390,7 @@ sandbox:
 
 ### Path Traversal Prevention
 
-Docker automatically prevents path traversal attacks:
+When a procedure runs in the container, Docker prevents path traversal:
 
 ```lua
 -- This CANNOT escape the container to access host files outside mounts

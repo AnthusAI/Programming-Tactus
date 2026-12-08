@@ -100,6 +100,15 @@ return {
 }
 ```
 
+What a host function returns arrives as plain data: dicts, lists, dataclasses and Pydantic models become Lua tables, with lists as 1-based arrays. Any other object is opaque to the procedure unless its class lists the attribute names the procedure may read:
+
+```python
+class ScoreHandle:
+    lua_readable_attribute_names = frozenset({"name", "refresh"})
+```
+
+Under a policy, every call into a host module is a `host.call` action named by its dotted path, so an operator can allow or deny individual functions (see [Policy](26-policy.qmd)).
+
 Use this pattern when the host application has a broad SDK-like surface and you want the client to call one small gateway instead of loading a large catalog of tool schemas. This keeps the base model context focused: the gateway can expose `api.list` and `docs.get`-style discovery so the agent loads detailed docs and examples only for the capability it needs. The model can compose the host APIs into a task-specific tool by writing a short Tactus snippet, while the host still owns authentication, policy, traces, budgets, HITL, and async handles. Plexus is one production example: its MCP server exposes `execute_tactus`, while the runtime injects `plexus` as a global for scorecards, scores, feedback, evaluations, reports, procedures, documentation, budgets, and handles.
 
 ## Testing Tool Usage
