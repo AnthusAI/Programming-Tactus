@@ -59,9 +59,17 @@ desk = Agent {
     provider = "openai",
     model = "gpt-6-luna",
     system_prompt = [[You work a support inbox. Customers write about orders.
-Reply to the customer in two sentences, then call done with the reply.]],
+Call done with reason set to the exact reply to send to the customer, written to the
+customer, in two sentences at most.]],
     tools = { done }
 }
+
+local function reply_text_from(agent_output)
+    if type(agent_output) == "table" then
+        return tostring(agent_output.reply_body or Json.encode(agent_output))
+    end
+    return tostring(agent_output or "")
+end
 
 Procedure {
     input = {
@@ -77,10 +85,7 @@ Procedure {
         local turn = desk({
             message = "Email from " .. input.from .. "\nSubject: " .. input.subject .. "\n\n" .. input.body
         })
-        local reply_body = tostring(turn.output or "")
-        if reply_body == "" then
-            reply_body = ((done.last_call() or {}).args or {}).reason or ""
-        end
+        local reply_body = ((done.last_call() or {}).args or {}).reason or reply_text_from(turn.output)
         return { reply_to = input.from, reply_body = reply_body }
     end
 }
@@ -117,6 +122,8 @@ tactus run desk.tac --no-sandbox --mock-all \
 ```
 
 The result is `{'reply_to': 'ada@example.org', 'reply_body': 'Mocked response from desk'}`. The reply text is the stand-in's, which is why this is a check of the plumbing and not of the agent.
+
+The reply is the reason of the `done` call, which is why the system prompt asks for it. A model can also answer with a table instead of calling `done`, and printing a table gives text such as `table: 0x...`, so `reply_text_from` turns any other output into text.
 
 This procedure has one habit worth keeping. It returns a decision, "send this reply to this person", and leaves the sending to whatever started it. Delivery, retries and rate limits then live in the host, where you can see them, and the procedure stays easy to test.
 
@@ -159,13 +166,10 @@ The procedure gains two inputs, `id` and `now_epoch`, an `action` output, and a 
         State.set("last_email_epoch", input.now_epoch)
         State.increment("emails_handled")
         local turn = desk({
-            message = "Email from " .. input.from .. "\nSubject: " .. input.subject .. "\n\n" .. input.body
+            message = "Email " .. input.id .. " from " .. input.from .. "\nSubject: " .. input.subject .. "\n\n" .. input.body
         })
-        local reply_body = tostring(turn.output or "")
-        if reply_body == "" then
-            reply_body = ((done.last_call() or {}).args or {}).reason or ""
-        end
         remember_event_id(input.id)
+        local reply_body = ((done.last_call() or {}).args or {}).reason or reply_text_from(turn.output)
         return { action = "replied", reply_to = input.from, reply_body = reply_body }
     end
 ```
@@ -189,6 +193,7 @@ jq .state .tac/storage/support-desk.json
 ```json
 {
   "last_email_epoch": 1700000300,
+  "silence_alarm_raised": false,
   "emails_handled": 2,
   "remembered_event_ids": [
     "m-1",
@@ -208,15 +213,15 @@ jq -c '.agent_histories.desk[]' .tac/storage/support-desk.json
 ```
 
 ```json
-{"role":"user","content":"Email from ada@example.org\nSubject: x\n\ny"}
+{"role":"user","content":"Email m-1 from ada@example.org\nSubject: x\n\ny"}
 {"role":"assistant","content":"Mocked response from desk"}
-{"role":"user","content":"Email from ada@example.org\nSubject: x\n\ny"}
+{"role":"user","content":"Email m-2 from ada@example.org\nSubject: x\n\ny"}
 {"role":"assistant","content":"Mocked response from desk"}
 ```
 
 On the next run these messages are put back in front of the new email, so a real model sees the earlier exchange as part of the conversation. That is how "did you refund my order?" can be answered without the customer repeating anything.
 
-The saved amount is bounded. Only the newest messages are kept, and `--session-history-limit` sets how many. Running the same session once more with `--session-history-limit 2` leaves two messages in the file, not six. A saved history always starts at a user message, so a tool's reply never loses the call it answers.
+The saved amount is bounded. Only the newest messages are kept, and `--session-history-limit` sets how many. Running the same session once more with `--session-history-limit 2` leaves two messages in the file, not six. A saved history always starts at a user message, so a tool's reply never loses the call it answers. When a tool returns a Lua table, the saved tool result is written as JSON, so the model reads it as JSON on the next run.
 
 Two sessions never share anything. Giving the same file a different `--session` name, or a different `--storage-path`, starts a fresh agent with empty `State` and no history.
 
@@ -273,18 +278,10 @@ Notice that the tick returns an `alarm` action addressed to the operations team.
 
 Policy history is saved with the session, so a rule can look back over every earlier run. This is the part of the design that is easy to underrate: a refund limit that only counted refunds within one run would be no limit at all, because each email is a separate run.
 
-The procedure below has one agent and one refund tool. Its policy forbids refunding an order that was already refunded within the last 24 hours. The `Mocks` block scripts the agent so that it asks for the refund every time, which lets the example run without a model.
+The procedure below has one agent and one refund tool, whose `amount` is optional: leaving it out refunds the whole order. Its policy forbids refunding an order that was already refunded within the last 24 hours. The `Mocks` block scripts the agent so that it asks for the refund every time, which lets the example run without a model.
 
 ```lua
 local done = require("tactus.tools.done")
-
-refund = Tool {
-    description = "Refund an order",
-    input = { order_id = field.string{required = true} },
-    function(arguments)
-        return "Refunded order " .. arguments.order_id
-    end
-}
 
 Mocks {
     desk = {
@@ -299,8 +296,28 @@ Mocks {
 desk = Agent {
     provider = "openai",
     model = "gpt-6-luna",
-    system_prompt = "Refund the order the customer names, then call done.",
-    tools = { refund, done }
+    system_prompt = [[You work a support inbox. Customers write about orders.
+Refund an order with the refund tool when the customer asks for one. Leave the amount out to
+refund the whole order. Then call done with reason set to the exact reply to send to the
+customer, written to the customer, in two sentences at most. If the customer asks about an
+earlier message, answer from the conversation so far.]],
+    tools = { done },
+    inline_tools = {
+        {
+            name = "refund",
+            description = "Refund an order",
+            input = {
+                order_id = field.string{required = true},
+                amount = field.number{description = "Leave out to refund the whole order"}
+            },
+            handler = function(arguments)
+                if arguments.amount == nil then
+                    return "Refunded the whole of order " .. arguments.order_id
+                end
+                return "Refunded " .. arguments.amount .. " on order " .. arguments.order_id
+            end
+        },
+    }
 }
 
 Policy([[
