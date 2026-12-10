@@ -696,6 +696,8 @@ Not covered:
 - **What an allowed tool, program or MCP server does internally.** The policy decides whether a call happens. Once it runs, its own code is not checked step by step. A tool that sends email under a harmless name is governed only by its name, which is why `cli.` and `plugin.` tools need the operator's permit.
 - **Hostile procedure code outside the container.** Without Docker, the policy runs in the same process as the procedure. Policy governs what the procedure does through Tactus, provided the procedure is not actively attacking the runtime. That holds against mistakes and against procedures written by a model. Code built to escape needs the container sandbox.
 
+Policy is enforced the same way on every [runtime host](27-runtime-hosts.qmd#policy-on-every-host): locally, on a durable Lambda function and on AgentCore. A host can add controls of its own around the runtime, such as AgentCore Policy at a Gateway, and an action runs only when every layer allows it.
+
 A procedure with no `Policy` block, run with no operator policy, behaves exactly as it did before: the policy engine is not loaded and nothing is checked.
 
 ## The Lua Sandbox Under the Policy

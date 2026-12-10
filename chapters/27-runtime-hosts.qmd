@@ -1,0 +1,318 @@
+# Runtime Hosts
+
+A Tactus procedure does not know where it runs. The same `.tac` file runs from the command line, as an AWS Lambda durable function, and on Amazon Bedrock AgentCore Runtime, and nothing in the file changes between them. There is no Lambda primitive, no AgentCore primitive and no AWS import in the language. What differs is the **host**: where a run's saved steps live, how a waiting run is continued, and what the machine around it can do.
+
+This chapter covers what a host is, what stays the same on every host, how the three hosts differ, and how to choose between them.
+
+::: {.callout-warning}
+## Preview
+
+The durable Lambda host and the AgentCore host are built and have been run on real AWS accounts, but they are not part of a released version of Tactus yet. They live in open pull requests on [AnthusAI/Tactus](https://github.com/AnthusAI/Tactus): the durable Lambda adapter in pull request 145 and the AgentCore adapter in draft pull request 148, which builds on it. Names, flags and limits in this chapter come from those branches and can still change before they are merged. The local host is the released behavior.
+:::
+
+## What a Host Is
+
+A host is the code and the service that carry a run. Every host does the same four jobs:
+
+1. It **starts** a run from an input.
+2. It **stores** the run's saved steps and its [policy history](26-policy.qmd#pausing-and-resuming), so a finished step is never run again.
+3. It **continues** a run that stopped to wait for a person, a time or other runs.
+4. It **delivers** the answers a run is waiting for.
+
+A procedure reaches the host only through the primitives it already uses: an agent turn, a tool call, `Human.approve` and its relatives, `Procedure.defer`, `Procedure.await_children`, and `Procedure.run`. Each one is a checkpointed step or a suspension point, as described in [Checkpointing](11-checkpointing.qmd). The host decides what a suspension means in practice.
+
+Tactus does not depend on AWS. The adapters are optional extras, `tactus[aws-durable]` and `tactus[agentcore]`, and base Tactus never imports anything from AWS. Most procedures run locally without Docker, and a procedure that runs on a cloud host does not need Docker either.
+
+## The Same Procedure Everywhere
+
+This procedure drafts an announcement, asks a person to approve it with a one-day timeout, and then waits out a cooling-off date before returning. It is the example the Tactus repository uses for both cloud hosts:
+
+```lua
+Procedure {
+    input = {
+        topic = field.string{required = true},
+        cooling_off_until = field.string{default = "2030-01-01T00:00:00Z"}
+    },
+    output = {
+        approved = field.boolean{required = true},
+        announcement = field.string{required = true}
+    },
+    function(input)
+        local draft_turn = drafter({message = "Draft a two sentence announcement about: " .. input.topic})
+        local draft = tostring(draft_turn.output)
+
+        local approved = Human.approve({
+            message = "Publish this announcement? " .. draft,
+            timeout = 86400,
+            default = false
+        })
+
+        if not approved then
+            return { approved = false, announcement = "" }
+        end
+
+        Procedure.defer({
+            key = "cooling-off",
+            resume_at = input.cooling_off_until,
+            reason = "wait out the cooling-off period before publishing"
+        })
+
+        return { approved = true, announcement = draft }
+    end
+}
+```
+
+It has three steps that matter: an agent turn, a person's approval, and a timed wait. Run its specifications with no model and no cloud account:
+
+```bash
+tactus test examples/85-durable-long-running.tac --mock
+```
+
+The same file then runs on each host. Only the way you start it, and the way the person's answer arrives, differ:
+
+```bash
+tactus run examples/85-durable-long-running.tac
+
+aws lambda invoke --function-name "<FunctionName>:live" \
+  --invocation-type Event --cli-binary-format raw-in-base64-out \
+  --payload '{"topic": "the 2.0 release"}' response.json
+
+tactus agentcore invoke '{"input": {"topic": "the 2.0 release"}}'
+```
+
+## What Does Not Change
+
+Whatever the host, you can rely on these:
+
+- **Agents, tools, MCP servers and state** work the same way.
+- **Finished steps are not run again.** A resumed run replays the procedure from the top, and every step that already finished returns its saved result. After a person approves the draft, the drafting turn does not run again, and the draft they approved is the draft that is published.
+- **The rules of replay apply.** Code between steps runs again on every resume, so non-deterministic work (the time, random numbers, calls to the outside) belongs inside a checkpointed step, and a `Procedure.defer` takes a stable `key` and the same `resume_at` on replay. These are the rules in [Checkpointing](11-checkpointing.qmd), and they are what makes a procedure portable.
+- **Policy is enforced inside the runtime.** The author's `Policy` block and the operator's policy file are checked by the Tactus runtime before every action, on every host, and both must allow the action. History survives a pause: a daily limit on emails still counts the emails sent before an approval that took hours. See [Policy](26-policy.qmd).
+
+## How the Hosts Differ
+
+| | Local (`tactus run`) | Durable Lambda | AgentCore Runtime |
+|---|---|---|---|
+| Extra to install | none | `tactus[aws-durable]` | `tactus[agentcore]` |
+| The same `.tac` file | Yes | Yes | Yes |
+| Author and operator policy | Yes | Yes | Yes |
+| Saved steps and replay | Storage backend (memory or file) | The Lambda durable execution service | Tactus replays its own steps, stored as AgentCore Memory events |
+| Policy history across pauses | Storage backend | Saved with each step | One Memory event per policy event |
+| `Human.*` waits for a person | Terminal, IDE or channel | A durable callback; no compute while waiting | The run returns `WAITING_FOR_HUMAN`; you invoke the session again with the answer |
+| Timeout on a person's answer | The handler decides | The callback timeout | A one-time schedule resumes the session and the default value is used |
+| `Procedure.defer` | The process waits or exits | A durable wait | The run returns `WAITING_FOR_TIME`; a schedule resumes it at that time |
+| `Procedure.await_children` | A host callback you supply | Durable invokes of other functions | Other runtime sessions that report back to the parent |
+| How a run starts | Command line | `lambda invoke` on a version or alias | `InvokeAgentRuntime` with a session id |
+| How a waiting run continues | You rerun it | The service replays it | You invoke the same session id with a `resume` list |
+| Limits | None of its own | 30,000 operations, 100 MB, 1 MB per saved step, 1,000 pauses | 100 KB per Memory event (larger snapshots are chunked), 100 MB per invocation, session ids of at least 33 characters |
+| Isolation | Your machine | One function instance | One microVM per session |
+| Cost while waiting | Your machine | No compute billed | No compute billed once the session is idle |
+
+Two differences are worth understanding, because they change how you operate a run, not how you write it:
+
+- **AgentCore has no durable execution service under it.** Tactus replays its own saved steps from AgentCore Memory. A run whose host is lost in the middle of a step repeats that step. On Lambda the service owns replay.
+- **A waiting run on AgentCore holds no connection.** Each invocation returns one outcome, and the caller, a schedule or another run invokes the session again.
+
+## Durable Lambda
+
+On Lambda the handler runs your procedure inside a durable execution. Each thing that can pause, or that must not happen twice, maps onto one durable operation:
+
+| In the procedure | On Lambda |
+|---|---|
+| An agent turn, model call or tool call | A saved step. On resume the saved result is returned and the model is not called again. |
+| `Human.approve`, `input`, `review`, `select`, `multiple`, `escalate` | A durable callback. The function creates a callback, sends its `callback_id` to the approval channel, and suspends. The `timeout` becomes the callback timeout. |
+| `Procedure.defer({ key, resume_at, reason })` | A durable wait until `resume_at`. If the time has passed, the function continues at once. |
+| `Procedure.await_children` | A durable wait on child executions, for `"all"` or `"any"` of them. |
+| `Procedure.run` of an in-process sub-procedure | A child context, replayed with its parent. |
+| Dogwood policy history | Saved with the run and restored on resume. |
+
+The ready-made entry point is `tactus.adapters.aws_durable.lambda_handler.handler`. Package your `.tac` file with `tactus[aws-durable]`, set `TACTUS_PROCEDURE_PATH` to the file, and the invocation event becomes the procedure's input. To send approval notices to your own channel, set `TACTUS_APPROVAL_HANDLER` to `package.module:callable`.
+
+Three behaviors to know:
+
+- **A callback result is JSON.** It is the answer itself (`true`, `"blue"`, an object), or an object whose `value` key holds the answer. For an approval, `{"approved": true}` also works. An answer that does not match the interaction's `response_schema` fails the execution with a message naming the problem.
+- **A changed `Procedure.defer` fails closed.** If a replay finds a different `key` or `resume_at`, the function raises a continuation conflict instead of quietly waiting for another time.
+- **A changed policy fails closed.** If the author's or operator's policy changed while the run was paused, the resume fails unless the operator sets `accept_changed_policy`, and it must be set again on every later resume.
+
+### Limits to Plan For
+
+AWS limits one durable execution, and none of these can be raised:
+
+| Limit | Value |
+|---|---|
+| Durable operations in one execution | 30,000 |
+| Total persisted data in one execution | 100 MB |
+| Saved result of one step | 1 MB |
+| Pause and resume requests in one execution | 1,000 |
+
+Tactus does not roll a run over into a new execution when it reaches a limit. A run that goes past one fails, and the function reports which. The practical advice is to design long loops so they stay under the limits, for example by processing a long list in batches and making each batch its own execution.
+
+The 1 MB limit is the one authors meet first, because the saved result of a step is stored whole. Return what the next step needs, not everything the step saw: a summary, an identifier or the path of a stored file instead of a whole transcript. Cap tool results so a tool that reads a web page returns an excerpt. The adapter checks each result before saving it, and a result that is too big fails the run with a message naming the step and its size.
+
+### Deploying
+
+The Tactus-examples repository has an AWS CDK stack under `deploy/aws-cdk/` that packages the procedure as a container image, creates the durable function with an alias named `live`, and creates an HTTP approval endpoint that completes callbacks. It was deployed to a real account in December 2026: invoking through the alias, approving through the endpoint, the timed wait, and the callback timeout all worked, and the drafting turn with a real model ran once and was not repeated on replay. Executions that last for days have not been run.
+
+Durable functions are started through a version or alias, never the bare function name. Listing executions is the reverse and takes the bare name.
+
+## AgentCore Runtime
+
+On AgentCore, each runtime session is one run of the procedure. The run's saved steps and policy history are kept in AgentCore Memory, so a run that waits can stop, release its compute, and continue later.
+
+### Packaging and Deploying
+
+The runtime is a direct-code deployment, a zip of Tactus and your procedure with no container.
+
+```bash
+pip install "tactus[agentcore]"
+
+tactus agentcore package examples/85-durable-long-running.tac --arch arm64 -o app.zip
+
+tactus agentcore deploy app.zip \
+  --procedure procs/85-durable-long-running.tac \
+  --runtime-role arn:aws:iam::123456789012:role/tactus-agentcore-runtime-execution \
+  --scheduler-role arn:aws:iam::123456789012:role/tactus-agentcore-scheduler \
+  --bucket my-tactus-agentcore-code --region us-east-2 \
+  --arch arm64 --env OPENAI_API_KEY
+
+tactus agentcore invoke '{"input": {"topic": "the 2.0 release"}}'
+tactus agentcore destroy
+```
+
+| Command | Effect |
+|---|---|
+| `package` | Builds a zip of Tactus and its dependencies as wheels for the chosen architecture, adds your procedure files under `procs/` and a `main.py` that starts the runtime app. It installs wheels only, so nothing is compiled on your machine. The zip is about 90 to 100 MB. |
+| `deploy` | Uploads the zip, creates an AgentCore Memory resource and the runtime, and waits until it is ready, about four minutes. A failed deploy deletes what it created. It writes `agentcore-deployment.json`. |
+| `invoke` | Sends a payload and prints the outcome. A new session id is made unless you pass `--session`. |
+| `destroy` | Deletes the runtime, memory and uploaded code named in the record. Safe to run twice. |
+
+`--arch` is `arm64` (the default) or `x86_64` and cannot change after the runtime is created. `--env NAME` copies a variable from your shell, such as a model key, into the runtime's environment; the value is never printed or written to the deployment record. The runtime's code directory is read-only, so a procedure that writes files writes under `/tmp`.
+
+The adapter needs three IAM roles: a deployer, a runtime execution role, and, only when the procedure defers or puts timeouts on `Human.*`, a scheduler role. Least-privilege policies for all three are in `docs/agentcore-iam/` in the Tactus repository, and each permission was tested by removing it.
+
+### Invoking and Continuing a Run
+
+The invocation payload is JSON, and every key is optional:
+
+```json
+{
+  "input": {"topic": "the 2.0 release"},
+  "resume": [],
+  "parent": {"runtime_arn": "...", "session_id": "...", "child_id": "..."}
+}
+```
+
+The runtime session id is the run. Use a new id for a new run and the same id to continue one. AgentCore requires at least 33 characters, so use a UUID. Invocations of one session run one at a time.
+
+Every invocation returns one outcome document:
+
+| `status` | Other fields | Meaning |
+|---|---|---|
+| `COMPLETED` | `result` | The procedure finished and returned `result`. |
+| `FAILED` | `error` | The procedure raised an error. This is an outcome with HTTP 200, so a caller can tell a procedure failure from an infrastructure failure. |
+| `WAITING_FOR_HUMAN` | `request` | A `Human.*` call is waiting. `request` holds `request_id`, `request_type`, `message`, `options`, `timeout_seconds`, `expires_at` and `created_at`. |
+| `WAITING_FOR_TIME` | `resume_at`, `continuation_key`, `reason` | A `Procedure.defer` is waiting. |
+| `WAITING_FOR_CHILDREN` | `children` | A `Procedure.await_children` is waiting. Each child has `id`, `terminal` and `status`. |
+
+To continue a waiting run, invoke the same session with a `resume` list. The run replays its saved steps and continues from the first step that has no result.
+
+| Event | Fields | Use |
+|---|---|---|
+| `{"kind": "human_response", ...}` | `request_id`, `value` | Answer the `Human.*` call named by `request.request_id`. |
+| `{"kind": "child_result", ...}` | `id`, `status` (`succeeded` or `failed`), `result` or `error` | Report a child's result. Children do this themselves. |
+| none, `"resume": []` | | Replay with no new information, for a timer that came due or a request timeout that passed. |
+
+When the runtime knows its own ARN and the scheduler role, a run that returns `WAITING_FOR_TIME`, or `WAITING_FOR_HUMAN` with a timeout, creates a one-time EventBridge Scheduler schedule that invokes the session with `{"resume": []}` at that time, and the schedule deletes itself afterwards. A schedule is created at least about a minute ahead and fires within about 15 seconds of its time.
+
+### Children
+
+```lua
+local wait = Procedure.await_children({
+    mode = "all",
+    children = {
+        {id = "alpha", payload = {count = 3}},
+        {id = "beta", payload = {count = 4}, runtime_arn = "arn:aws:bedrock-agentcore:..."},
+    },
+})
+```
+
+Each child is another runtime session, on this runtime or on the runtime named by `runtime_arn`. The first time the wait is reached, every child that has not started is started with `payload` as its input and a link to its parent. A child returns `{"status": "ACCEPTED"}` at once, keeps running in the background, and when it finishes invokes the parent session with a `child_result` event. A wait is limited to 20 children, nested at most three deep.
+
+### How a Run Is Stored
+
+A procedure is one AgentCore Memory session, and every record is one immutable Memory event of at most 102,400 bytes. The record's kind is named by its `record_type`:
+
+| `record_type` | Written when |
+|---|---|
+| `snapshot_chunk`, `snapshot_commit` | The saved steps, state or status change. A snapshot is the procedure's metadata as compressed JSON split into chunks, and it exists only when its commit event exists. |
+| `policy_event` | Every action the policy decided, with its verdicts. |
+| `human_request`, `human_response` | A `Human.*` call that had to wait, and its answer. |
+| `child_started`, `child_result` | A child was started, and its result arrived. |
+| `parent_link` | This session was started as a child. |
+
+A reader never sees half of a snapshot, events come back in the order they were written, and events are never changed. Because of that, a procedure's status moves forward by new snapshots, and an older snapshot still reads `RUNNING` after the run completed. The policy events make a readable audit trail of what the run decided.
+
+The memory resource expires events after the duration you chose when you created it, from 7 to 365 days. A run that waits longer than that loses its saved steps. Each saved step writes a snapshot, so the number of events grows with the number of steps.
+
+### What Was Run on Real AWS
+
+On 9 and 10 December 2026, in one account in us-east-2, through the least-privilege deployer role, with everything deleted afterwards:
+
+- Deploying with `package` and `deploy` worked on both Arm64 and x86_64.
+- A second call on one session replayed from Memory, and a real model call was not repeated on replay.
+- `Human.approve` returned `WAITING_FOR_HUMAN`, and a `human_response` completed the run.
+- An approval timeout was resumed by a schedule that the runtime created, with no one invoking, and the run completed with the default value.
+- `Procedure.defer` was resumed by its schedule, and a parent with two children completed.
+- A `Policy` that forbids `File.write` denied the write in a deployed runtime. The same procedure without the policy wrote the file.
+
+Not yet verified: a session that stays busy for more than 15 minutes, what AgentCore Policy's decision log contains, what a session receives under the IAM agent identity preview, and a real bill.
+
+## Policy on Every Host
+
+Tactus checks policy inside the runtime, before an action happens, wherever the runtime runs. A host can add controls of its own around the runtime. They answer different questions, and both can apply to one run.
+
+AgentCore Policy is one such control. It decides at an AgentCore Gateway: a tool reached through a Gateway is checked by AgentCore Policy on every call, outside the procedure. AgentCore has no API for asking it for a decision, so it cannot be used for an action that does not pass through a Gateway. It is an extra operator layer, and the action runs only when the Tactus layers and the Gateway all allow it.
+
+| Control | Tactus policy (in the runtime) | AgentCore Policy (at a Gateway) | AgentCore network mode |
+|---|---|---|---|
+| An agent's tool call | Yes | Only when the tool is reached through a Gateway | No |
+| An MCP tool call | Yes | Yes, when the MCP server is a Gateway target | No |
+| A model call | Yes | No | No |
+| A sub-procedure call | Yes | No | No |
+| A question to a person | Yes | No | No |
+| File access through Tactus (`File.*`) | Yes | No | No |
+| Rules over what already happened in the run | Yes, for the whole run, across pauses | Yes, within one policy session of at most 24 hours | No |
+| Whether the host can reach the network at all | No | No | Yes: public, or a VPC you control |
+| Code that goes around Tactus (raw sockets, Python run from Lua) | Not blocked | Not blocked | Network only |
+
+To put AgentCore Policy in front of a procedure's tools, run those tools behind a Gateway and give the procedure the Gateway as an MCP server. Tactus policy still decides first, inside the procedure.
+
+Tactus policy is a check on actions that pass through Tactus. It is not an operating system firewall. On AgentCore the hard boundary is the runtime's network mode and the execution role's IAM permissions, and for hostile code on any host it is the container sandbox described in [Policy](26-policy.qmd#policy-in-the-docker-sandbox).
+
+## Choosing a Host
+
+Start local. A procedure that works locally works on the others, and local runs are where you write and test it with `tactus test --mock`.
+
+Choose **durable Lambda** when runs are short and CPU-bound, when you want the service to own durability and replay, or when your tools already run as Lambda functions.
+
+Choose **AgentCore** when runs spend most of their time waiting on models or tools, when you want a managed per-session microVM, a Gateway with AgentCore Policy in front of your tools, or Memory and identity from the same service.
+
+A run that waits a day for a person costs close to nothing on either. The difference shows up in running time. AgentCore bills per second from the time a session is ready, does not bill CPU while the session waits on a model call, and reclaims memory after 120 seconds idle. Lambda bills the whole duration of a running step, and durable functions add a charge per operation and per gigabyte written. For an illustration, a ten-minute run with 30 seconds of CPU on 2 GB of memory on Arm64 comes to about $0.007 on AgentCore and about $0.016 on Lambda, using rates read on 9 December 2026. That is arithmetic, not a measured bill, and prices change, so check the current pricing pages before you budget.
+
+## Summary
+
+**Key takeaways:**
+
+- The `.tac` file has no host in it. The same procedure runs locally, on a durable Lambda function and on AgentCore Runtime
+- A host starts runs, stores saved steps and policy history, continues waiting runs, and delivers answers. Everything else about the procedure stays the same
+- On Lambda the service owns replay and a waiting run is a suspended function. On AgentCore, Tactus replays its own steps from Memory and a waiting run is an outcome you answer by invoking the session again
+- Dogwood policy is enforced in the runtime on every host. AgentCore Policy, at a Gateway, is an extra layer, and every layer must allow an action
+- The cloud hosts are optional extras and are in preview. Tactus is not tied to AWS, and most procedures run without Docker
+
+**Best practices:**
+
+- Write and test locally with `tactus test --mock`, then deploy
+- Put anything non-deterministic inside a checkpointed step, and give every `Procedure.defer` a stable key and a `resume_at` derived from input or from a saved step
+- Keep step results small, and plan long loops around the host's limits
+- Resume a paused run under the policy it started with; set `accept_changed_policy` only on purpose
+- Treat Tactus policy as a guardrail on a procedure's choices, and use network mode, IAM and the container sandbox for hard boundaries
