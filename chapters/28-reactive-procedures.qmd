@@ -1,91 +1,31 @@
-# Reactive Procedures
+# Always-On Reactive Procedures
 
-A normal procedure runs once, returns, and exits. A **reactive procedure** stays running. It waits for events (an email arrives, a webhook fires, a clock reaches 08:00), decides which of its rules the event matches, runs that rule's handler, and goes back to waiting. Replies leave through an outbox that paces them and asks the policy before each send. This suits an agent that works a support inbox for months.
+Most reactive agents are better built from short runs. In that design each event starts one ordinary run that loads a saved session, handles the event, saves and exits, so nothing has to stay up between events, the same file runs on every host, and a failure affects one event. [Reactive Agents from Short Runs](29-reactive-agents.qmd) builds one step by step, and [Runtime Hosts](27-runtime-hosts.qmd) says where to run it. Start there.
+
+This chapter describes the other option, a **reactive procedure**: one process that stays up and runs `On.event`, `On.timer` and `On.silence` rules. It is a narrower tool for narrower reasons:
+
+- You run and watch the process yourself, and you want it to be a single thing you can start, stop and inspect.
+- You want rules that are data, so that `tactus inbox show` prints them, `tactus inbox test` explains which condition matched, and a specification can test a rule without a model.
+- You want Lua local variables and timers to live in memory for as long as the process lives, instead of going through `State` on every event.
+- You want a paced outbox with deduplication and a policy check at dispatch time, built in.
+
+If none of these applies, build the agent from short runs.
+
+A normal procedure runs once, returns, and exits. A reactive procedure stays running. It waits for events (an email arrives, a webhook fires, a clock reaches 08:00), decides which of its rules the event matches, runs that rule's handler, and goes back to waiting. Replies leave through an outbox that paces them and asks the policy before each send. This suits an agent that works a support inbox for months, when you are willing to keep a process up for it.
 
 A reactive procedure is still an ordinary `.tac` file with no host in it. It runs locally, embedded in a Python service, or as a long-lived AWS Lambda durable function that costs nothing while it waits. See [Runtime Hosts](27-runtime-hosts.qmd) for what a host is.
 
-::: {.callout-warning}
-## Preview
+::: {.callout-note}
+## Available in Tactus 0.55.0
 
-Reactive procedures are built in open pull requests on [AnthusAI/Tactus](https://github.com/AnthusAI/Tactus), not in a released version yet: the local runtime in draft pull request 144, and the Lambda host in draft pull request 146, which builds on it. The Lambda host runs under the durable SDK's local test runner and has not been run against a real AWS account. Names and limits can change before they are merged.
+Reactive procedures ship in Tactus 0.55.0, locally and as a Lambda durable function. The Lambda host and its example stack have been run on real AWS accounts.
 :::
 
 ## The Refund Desk
 
 This procedure answers refund emails, escalates urgent senders, archives everything else, sends a digest of the archive every morning, and raises an alarm if the mail feed goes quiet. It is the whole file, `examples/86-reactive-refund-desk.tac`:
 
-```lua
-Inbox {
-    sources = {"email", "heartbeat"},
-    dedupe_by = "id",
-    when_nothing_matches = "archive",
-    conflict = "all"
-}
-
-Outbox {
-    channels = { email = {pace = "1m"} }
-}
-
-On.event "urgent_escalation" {
-    source = "email",
-    when = all_of(
-        contains_any_ignoring_case("subject", {"chargeback", "lawyer", "urgent"}),
-        never(ends_with_ignoring_case("from", "@example.com"))
-    ),
-    handle = function(event)
-        Outbox.send {
-            channel = "email",
-            id = "escalation-" .. event.id,
-            to = "duty-manager@example.com",
-            body = "Urgent message from " .. event.from .. ": " .. event.subject
-        }
-        return Stop
-    end
-}
-
-On.event "refund_request" {
-    source = "email",
-    when = any_of(
-        contains_any_ignoring_case("subject", {"refund", "money back"}),
-        starts_with_ignoring_case("subject", "re: refund")
-    ),
-    handle = function(event)
-        Outbox.send {
-            channel = "email",
-            id = "refund-reply-" .. event.id,
-            to = event.from,
-            body = "Thanks for writing. We have started your refund and will confirm shortly."
-        }
-    end
-}
-
-On.timer "morning_digest" {
-    every = "1d", at = "08:00", timezone = "America/Los_Angeles",
-    handle = function(timer)
-        local overnight_archived_events = Inbox.archived({since = timer.last_fired})
-        Outbox.send {
-            channel = "email",
-            id = "digest-" .. timer.scheduled_for,
-            to = "support-lead@example.com",
-            body = "Unmatched messages since the last digest: " .. #overnight_archived_events
-        }
-    end
-}
-
-On.silence "mail_feed_went_quiet" {
-    source = "heartbeat",
-    after = "15m",
-    handle = function(silence)
-        Outbox.send {
-            channel = "email",
-            id = "silence-" .. silence.scheduled_for,
-            to = "ops@example.com",
-            body = "No heartbeat for " .. silence.quiet_for
-        }
-    end
-}
-
-Procedure { mode = "reactive" }
+```lua {file="code/chapter-28/86-reactive-refund-desk.tac" show-path="true"}
 ```
 
 Reading it from the top:
@@ -271,7 +211,7 @@ A procedure that runs for months would accumulate unlimited policy history. In r
 
 ## Reactive Procedures on Lambda
 
-The same file runs as one long-lived durable function. Events arrive through a forwarder Lambda that writes them to a DynamoDB inbox table and wakes the suspended function by completing its callback. While it waits, nothing is billed.
+The same file runs as one long-lived durable function. If what you want on Lambda is an agent that reacts to events, a short-run agent on plain Lambda or AgentCore needs no durable execution, no ceiling on the number of events and no single consumer to keep alive, so prefer it. This design is for a reactive procedure you already have, or one whose rules you want inspectable. Events arrive through a forwarder Lambda that writes them to a DynamoDB inbox table and wakes the suspended function by completing its callback. While it waits, nothing is billed.
 
 ```
 SQS + EventBridge --> forwarder Lambda --(1) put event--> DynamoDB inbox table
@@ -321,6 +261,7 @@ Test timers and silence rules by advancing the procedure's clock rather than wai
 
 **Key takeaways:**
 
+- Most reactive agents are better built from short runs; a reactive procedure is the always-on alternative, for a process you run and watch and rules you want to inspect
 - A reactive procedure is `Procedure { mode = "reactive" }` with an `Inbox`, an optional `Outbox`, and `On.event`, `On.timer` and `On.silence` rules
 - Rules match with inspectable matchers, and a plain function is an escape hatch
 - Events are handled one at a time, and a handler can pause like any procedure
@@ -330,6 +271,7 @@ Test timers and silence rules by advancing the procedure's clock rather than wai
 
 **Best practices:**
 
+- Choose a reactive procedure on purpose, for inspectable rules or an in-memory process, and otherwise use short runs
 - Give every `Outbox.send` a stable `id` built from the event's id, so a repeated handler does not send twice
 - Put the most specific rule first and return `Stop`, as `urgent_escalation` does
 - Use matchers, and run `tactus inbox test` on sample events before deploying

@@ -53,6 +53,7 @@ book:
         - chapters/19-error-handling.qmd
         - chapters/20-deployment-patterns.qmd
         - chapters/27-runtime-hosts.qmd
+        - chapters/29-reactive-agents.qmd
         - chapters/28-reactive-procedures.qmd
     - part: "Part VIII: Policy and Safety"
       chapters:
