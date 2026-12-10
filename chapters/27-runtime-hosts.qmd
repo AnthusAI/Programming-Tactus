@@ -167,7 +167,36 @@ The Tactus-examples repository has an AWS CDK stack under `deploy/aws-cdk/` that
 
 Pass context options with `-c name=value`. `stack_name_suffix` is appended to every stack name so a second copy can run beside the first, `bootstrap_qualifier` is the qualifier of a customized `cdk bootstrap --qualifier`, `stacks` limits which of the stacks are created, and `operator_policy_file` bakes a Dogwood operator policy file into the image and needs a Tactus build whose Lambda handlers read `TACTUS_OPERATOR_POLICY_PATH` (Tactus PR 152). Before `cdk destroy`, stop every running execution with `aws lambda stop-durable-execution --durable-execution-arn <arn>`, or CloudFormation can leave the stack in `DELETE_FAILED`.
 
-Durable functions are started through a version or alias, never the bare function name. Listing executions is the reverse and takes the bare name.
+Durable functions are started through a version or alias, never the bare function name. Listing executions is the reverse: `aws lambda list-durable-executions-by-function --function-name <name>` takes the bare name and rejects an alias, and `--qualifier <version number>` narrows the list to one version.
+
+::: {.callout-warning}
+## Redeploying while an execution is paused
+
+A paused durable execution is pinned to the function version that started it. If you redeploy a tighter policy while an execution waits for approval, it resumes on the old version with the old policy: in testing, a refund of 900 went through on a resumed run that the new cap denies. Before you tighten a policy, stop or finish the in-flight executions with `aws lambda stop-durable-execution --durable-execution-arn <arn>`, then deploy. A redeploy while an execution is paused also blocks CloudFormation from cleaning up the old function version until it ends; one deploy took 508 seconds for this reason.
+:::
+
+#### Without CDK
+
+The CDK stack is not required. To create the function yourself:
+
+- Package it as a container image, because Tactus is larger than the zip limit. Start `FROM public.ecr.aws/lambda/python:3.13`, run `pip install "tactus[aws-durable]"`, copy in the `.tac` file, set `TACTUS_PROCEDURE_PATH` to it, and set the image command to `tactus.adapters.aws_durable.lambda_handler.handler`.
+- Pass `--durable-config`, for example `--durable-config RetentionPeriodInDays=1,ExecutionTimeout=3600`, to `aws lambda create-function`. Durable execution is a setting made when the function is created.
+- Run `aws lambda publish-version` and create an alias, since only a version or alias can be invoked.
+- Give the execution role the managed policy `AWSLambdaBasicDurableExecutionRolePolicy`, plus `lambda:CheckpointDurableExecution` and `lambda:GetDurableExecutionState` on the function, and `secretsmanager:GetSecretValue` if the model key comes from Secrets Manager.
+- Set `TACTUS_MODEL_KEY_SECRET_ID` to the name of a secret whose plain-text value is the OpenAI key. The handler reads it once per cold start into `OPENAI_API_KEY`, so the key is not in the function configuration. Set `TACTUS_OPERATOR_POLICY_PATH` to a policy file copied into the image to add an operator policy.
+
+To approve without the CDK stack's endpoint, complete the callback with the AWS CLI:
+
+```bash
+aws lambda send-durable-execution-callback-success \
+  --callback-id <callback_id> \
+  --cli-binary-format raw-in-base64-out \
+  --result '{"approved": true}'
+```
+
+Allowed calls are not logged on a durable function. A denial is a `[POLICY] deny ...` line in the function's CloudWatch log group, and the allows are in the saved policy history in the execution history.
+
+[Running on Plain Lambda](29-reactive-agents.qmd#running-on-plain-lambda) gives the same CDK-free recipe for the short-run entry point.
 
 ## AgentCore Runtime
 

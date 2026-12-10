@@ -427,6 +427,12 @@ Policy error in examples/83-policy-history-across-a-pause.tac:
 
 To resume anyway, pass `--accept-changed-policy` to `tactus run`, or `accept_changed_policy=True` to `TactusRuntime`. Tactus then applies the new rules to the recorded history and logs a warning for every recorded decision the new policy would have made differently. Decisions already made are not undone; the new rules apply from the point of resuming.
 
+::: {.callout-warning}
+## A redeployed host does not change a paused run
+
+On an AWS Lambda durable function, a paused execution is pinned to the function version that started it. If you redeploy a tighter policy while an execution waits for approval, it resumes on the old version with the old policy and the fingerprint check never sees the new one: in testing, a refund of 900 went through on a resumed run that the new cap denies. Stop or finish in-flight executions before you tighten a policy (`aws lambda stop-durable-execution --durable-execution-arn <arn>`), then deploy. A redeploy while an execution is paused also blocks CloudFormation from cleaning up the old function version until the execution ends.
+:::
+
 ### Storage Backends
 
 In-memory storage, the default for `tactus run`, keeps the history for as long as the process runs. File storage (`tactus run --storage file`) keeps it on disk next to the run's saved steps, so a run can resume in another process. An application that embeds Tactus with its own storage backend needs two more methods to run procedures that have a policy:
@@ -532,6 +538,8 @@ There is one operator policy per run. Tactus looks for it in these places, and t
 | System configuration | `operator_policy: /etc/tactus/operator.dw` in `/etc/tactus/config.yml` or `/usr/local/etc/tactus/config.yml` | `tactus run`, the IDE |
 
 A relative path in a configuration file is relative to that file; on the command line, to the current directory. Applications that embed Tactus get exactly the operator policy they pass; the runtime does not read configuration files on its own. To apply the same policy `tactus run` would, call `operator_policy_file_from_configuration()` from `tactus.policy.operator_policy_sources`.
+
+The ready-made AWS entry points (the durable, reactive and short-run Lambda handlers, and the AgentCore runtime) do read a file, through one environment variable: `TACTUS_OPERATOR_POLICY_PATH`, the path of a policy file packaged with the code. `tactus agentcore package --operator-policy FILE` checks the file against each procedure, packages it and sets the variable. On Lambda, copy the file into the image and set the variable yourself. A variable that names a missing file stops the host instead of running without the policy.
 
 ```python
 from tactus.core.runtime import TactusRuntime
@@ -683,7 +691,7 @@ By default it replays the last file-storage run of that procedure. Use `--run <i
 
 ## What Gets Recorded
 
-Every decision is logged as a policy decision event with the action, the agent and the combined verdict, plus one entry per layer with that layer's own verdict and deciding rules by `@id`. The outcome of every allowed action (`response` or `error`) is recorded too, which is what temporal rules read. These events appear in the run log and in the IDE next to the action they belong to. Recorded events never include tool arguments or what a person typed.
+Every decision is logged as a policy decision event with the action, the agent and the combined verdict, plus one entry per layer with that layer's own verdict and deciding rules by `@id`. The outcome of every allowed action (`response` or `error`) is recorded too, which is what temporal rules read. These events appear in the run log and in the IDE next to the action they belong to. The saved policy history also records each tool call's `input`, so it can be replayed against a changed policy, but what a person typed into `Human.input` is not recorded. On a hosted runtime an allowed call is not logged, only a denial is (`[POLICY] deny ...` in CloudWatch); the allows are in the saved history, such as the `policy` item of a session's DynamoDB table.
 
 ## Policy in the Docker Sandbox
 

@@ -346,9 +346,9 @@ tactus run refund-once.tac --session refund-demo --no-sandbox --mock-all
 tactus run refund-once.tac --session refund-demo --no-sandbox --mock-all
 ```
 
-The first run logs `Policy allow refund (author: baseline)`. The second logs `[POLICY] Restored 6 policy events from the paused run` and then `[POLICY] deny refund requested by agent desk`: the rule found the earlier refund in the saved history, so the tool did not run. The agent is told which rule denied it and can choose something else, such as replying that the order was already refunded.
+The first run logs `Policy allow refund (author: baseline)`. The second logs `[POLICY] Restored 6 policy events recorded by earlier runs` and then `[POLICY] deny refund requested by agent desk`: the rule found the earlier refund in the saved history, so the tool did not run. The agent is told which rule denied it and can choose something else, such as replying that the order was already refunded.
 
-The log line says "paused run" even when the earlier run finished. It is the same restore path that a run resumed after a pause uses.
+It is the same restore path that a run resumed after a pause uses.
 
 The history is pruned after each run to the longest `within` window in your policies, so the session does not grow with the agent's age. This is why every temporal rule should carry a `within` window. A rule with no window cannot be pruned, so the full history is kept forever. Policy itself is covered in [Policy](26-policy.qmd).
 
@@ -438,7 +438,9 @@ Plain Lambda is the lightest option, with native triggers and very short cold st
 | `TACTUS_PROCEDURE_PATH` | The procedure file packaged with the function |
 | `TACTUS_SESSION_TABLE` | A DynamoDB table with string keys `inbox_id` (partition) and `record_key` (sort) |
 | `TACTUS_CLOCK_INPUT_NAME` | Optional. The input that receives the current time, `now_epoch` by default. An empty value turns it off. |
-| Event source | An SQS FIFO queue with **report batch item failures** on |
+| `TACTUS_MODEL_KEY_SECRET_ID` | Optional. The name of a Secrets Manager secret whose plain-text value is the OpenAI key. The handler reads it once per cold start into `OPENAI_API_KEY`, so the key is not in the function's configuration. The function role needs `secretsmanager:GetSecretValue` on the secret. |
+| `TACTUS_OPERATOR_POLICY_PATH` | Optional. A Dogwood operator policy file copied into the package, as a path relative to the package root. A path that names no file stops the function instead of running without the policy. |
+| Event source | An SQS FIFO queue with batch size 1 and **report batch item failures** on |
 | Message | `{"session_id": "support-desk", "input": {...}}`, sent with `MessageGroupId` set to the session id |
 
 The queue is the one-at-a-time guarantee, because SQS FIFO never delivers a second message of a group while the first is in flight. A message that fails is redelivered in order and, after the queue's retry limit, lands in the dead-letter queue. Because delivery is at least once, the procedure must ignore an event id it has handled, which step 2 already does.
@@ -446,12 +448,57 @@ The queue is the one-at-a-time guarantee, because SQS FIFO never delivers a seco
 The function fills in `now_epoch` itself when the message does not carry one, so a tick is the smallest message there is:
 
 ```json
-{"session_id": "support-desk", "input": {"kind": "tick"}}
+{"session_id": "support-desk", "input": {"kind": "tick"}, "scheduled_time": "2026-12-10T09:00:00Z"}
 ```
 
-EventBridge Scheduler puts that message on the queue every minute. You can also invoke the function directly with the same JSON, which is handy for a first test. When the handler finishes a batch it reports every message from the first failure onward as failed, so that the queue redelivers them in order. A run that pauses counts as not finished, which is why a pausing procedure does not belong on plain Lambda. The handler was exercised for this chapter against a stand-in for the DynamoDB table, with agents mocked, for a direct invocation and an SQS-shaped batch. A working CDK stack, `TactusShortRunDesk`, is in `deploy/aws-cdk/` of the Tactus-examples repository and runs the `08-reactive-agents` example. It has been deployed to real AWS.
+`scheduled_time` is not read by the procedure. It only makes each tick body different from the last, which matters because the queue drops a message whose body repeats (see the recipe below). EventBridge Scheduler puts that message on the queue every minute. You can also invoke the function directly with the same JSON, which is handy for a first test. When the handler finishes a batch it reports every message from the first failure onward as failed, so that the queue redelivers them in order. A run that pauses counts as not finished, which is why a pausing procedure does not belong on plain Lambda. The handler was exercised for this chapter against a stand-in for the DynamoDB table, with agents mocked, for a direct invocation and an SQS-shaped batch. A working CDK stack, `TactusShortRunDesk`, is in `deploy/aws-cdk/` of the Tactus-examples repository and runs the `08-reactive-agents` example. It has been deployed to real AWS.
 
-In that stack the queue has content-based deduplication on, because EventBridge Scheduler cannot set a deduplication id, so each tick body carries `aws.scheduler.scheduled-time` to stay unique and not be dropped. The queue's visibility timeout is 6 minutes, so a bad message reaches the dead-letter queue about 18 minutes after it arrives, and it blocks that session until then. The function reads the model key from Secrets Manager at cold start (`TACTUS_MODEL_KEY_SECRET_ID`, set from the `openai_secret_id` context option), so the key is never stored in the function environment or the template. You need Docker running, a recent CDK CLI (`npx aws-cdk@2` always works), `cdk bootstrap`, and about ten minutes for the first deploy. When you install Tactus from a branch, pin it to a commit SHA, because Docker caches the pip layer by the requirement text. Run only one `cdk deploy` per account at a time on one machine.
+#### Without CDK
+
+The stack is not required. A plain Lambda deployment is a container image, a function, a table, a FIFO queue and a schedule.
+
+Build the image from the Lambda Python base, Python 3.12 or 3.13, and point its command at the handler:
+
+```dockerfile
+FROM public.ecr.aws/lambda/python:3.13
+RUN pip install "tactus[aws]"
+COPY desk.tac ${LAMBDA_TASK_ROOT}/
+ENV TACTUS_PROCEDURE_PATH=desk.tac
+CMD ["tactus.session.lambda_handler.handler"]
+```
+
+Until a Tactus release contains `tactus.session`, install it from the source branch named in the Tactus-examples README instead of from PyPI. Create the DynamoDB table with the string keys `inbox_id` and `record_key`. Then give the function role these permissions, along with the basic Lambda logging permissions:
+
+| Service | Actions | On |
+|---|---|---|
+| DynamoDB | `GetItem`, `PutItem`, `DeleteItem`, `UpdateItem`, `Query` | The session table |
+| SQS | `ReceiveMessage`, `DeleteMessage`, `GetQueueAttributes` | The event queue |
+| Secrets Manager | `GetSecretValue` | The model key secret |
+
+Create the queue as FIFO with content-based deduplication on and a visibility timeout of 360 seconds, just above a 300 second function timeout, with a dead-letter queue. Add it as the function's event source with batch size 1 and `ReportBatchItemFailures`:
+
+```bash
+aws lambda create-event-source-mapping --function-name desk \
+  --event-source-arn <queue arn> --batch-size 1 \
+  --function-response-types ReportBatchItemFailures
+```
+
+EventBridge Scheduler cannot set a deduplication id, so the schedule's target puts the time in the message body. The target of the one-minute schedule is:
+
+```json
+{
+  "Arn": "<queue arn>",
+  "RoleArn": "<a role that scheduler.amazonaws.com can assume and that allows sqs:SendMessage on the queue>",
+  "Input": "{\"session_id\": \"support-desk\", \"input\": {\"kind\": \"tick\"}, \"scheduled_time\": \"<aws.scheduler.scheduled-time>\"}",
+  "SqsParameters": {"MessageGroupId": "support-desk"}
+}
+```
+
+The Scheduler fills in `<aws.scheduler.scheduled-time>` with the time of each tick.
+
+The saved session is two items in the table. Both have the partition key `inbox_id` set to `session#<id>`, where the id is the procedure id, which is the session name for a session. The item with the sort key `metadata` holds the State, the saved conversation and the checkpoints as JSON text in its `document_json` attribute. The item with the sort key `policy` holds the policy history the same way. Allowed calls are not logged on Lambda, only denials are (`[POLICY] deny ...` in CloudWatch), so the `policy` item is where the allows live. Each event in it records the tool call's input.
+
+In the example stack the queue has content-based deduplication on, because EventBridge Scheduler cannot set a deduplication id, so each tick body carries `aws.scheduler.scheduled-time` to stay unique and not be dropped. The queue's visibility timeout is 6 minutes, so a bad message reaches the dead-letter queue about 18 minutes after it arrives, and it blocks that session until then. The function reads the model key from Secrets Manager at cold start (`TACTUS_MODEL_KEY_SECRET_ID`, set from the `openai_secret_id` context option), so the key is never stored in the function environment or the template. You need Docker running, a recent CDK CLI (`npx aws-cdk@2` always works), `cdk bootstrap`, and about ten minutes for the first deploy. When you install Tactus from a branch, pin it to a commit SHA, because Docker caches the pip layer by the requirement text. Run only one `cdk deploy` per account at a time on one machine.
 
 One item holds the whole session in DynamoDB, and an item is limited to 400 KB. At the default of 100 saved messages per agent that is comfortable for chat-sized messages. If your agents exchange long documents, lower the saved history limit or keep the documents out of the conversation.
 
