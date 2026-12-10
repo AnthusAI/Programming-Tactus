@@ -165,6 +165,8 @@ The 1 MB limit is the one authors meet first, because the saved result of a step
 
 The Tactus-examples repository has an AWS CDK stack under `deploy/aws-cdk/` that packages the procedure as a container image, creates the durable function with an alias named `live`, and creates an HTTP approval endpoint that completes callbacks. It was deployed to a real account in December 2026: invoking through the alias, approving through the endpoint, the timed wait, and the callback timeout all worked, and the drafting turn with a real model ran once and was not repeated on replay. Executions that last for days have not been run.
 
+Pass context options with `-c name=value`. `stack_name_suffix` is appended to every stack name so a second copy can run beside the first, `bootstrap_qualifier` is the qualifier of a customized `cdk bootstrap --qualifier`, `stacks` limits which of the stacks are created, and `operator_policy_file` bakes a Dogwood operator policy file into the image and needs a Tactus build whose Lambda handlers read `TACTUS_OPERATOR_POLICY_PATH` (Tactus PR 152). Before `cdk destroy`, stop every running execution with `aws lambda stop-durable-execution --durable-execution-arn <arn>`, or CloudFormation can leave the stack in `DELETE_FAILED`.
+
 Durable functions are started through a version or alias, never the bare function name. Listing executions is the reverse and takes the bare name.
 
 ## AgentCore Runtime
@@ -194,9 +196,9 @@ tactus agentcore destroy
 | Command | Effect |
 |---|---|
 | `package` | Builds a zip of Tactus and its dependencies as wheels for the chosen architecture, adds your procedure files under `procs/` and a `main.py` that starts the runtime app. It installs wheels only, so nothing is compiled on your machine. The zip is about 90 to 100 MB. |
-| `deploy` | Uploads the zip, creates an AgentCore Memory resource and the runtime, and waits until it is ready, about four minutes. A failed deploy deletes what it created. It writes `agentcore-deployment.json`. |
+| `deploy` | Uploads the zip, creates an AgentCore Memory resource and the runtime, and waits until it is ready, which takes four to nine minutes (8.5 minutes in the last measured deployment). Everything is named `tactus_agentcore_...` and tagged `purpose=tactus-agentcore`. The names cannot be changed, so find your resources by that tag. A failed deploy deletes what it created. It writes `agentcore-deployment.json`. |
 | `invoke` | Sends a payload and prints the outcome. A new session id is made unless you pass `--session`. |
-| `destroy` | Deletes the runtime, memory and uploaded code named in the record. Safe to run twice. |
+| `destroy` | Deletes the runtime, memory and uploaded code named in the record. Safe to run twice: the second run finds no record file and reports that there is nothing to delete. |
 
 `--arch` is `arm64` (the default) or `x86_64` and cannot change after the runtime is created. `--env NAME` copies a variable from your shell, such as a model key, into the runtime's environment; the value is never printed or written to the deployment record. The runtime's code directory is read-only, so a procedure that writes files writes under `/tmp`.
 
@@ -238,7 +240,7 @@ When the runtime knows its own ARN and the scheduler role, a run that returns `W
 
 ### Using a Session as a Reactive Agent
 
-By default, one AgentCore session is one run of a procedure. Deploying with `--short-run-session` changes the meaning: every invocation of a session becomes one short run of a reactive agent, and the session keeps its `State`, conversation history and policy history in Memory between invocations. The same flag sets `TACTUS_SHORT_RUN_SESSION=true` in the runtime. The session id then names the agent, so choose one and keep it. [Reactive Agents from Short Runs](29-reactive-agents.qmd#running-on-agentcore) shows the deploy and invoke commands and where ticks come from.
+By default, one AgentCore session is one run of a procedure. Deploying with `--short-run-session` changes the meaning: every invocation of a session becomes one short run of a reactive agent, and the session keeps its `State`, conversation history and policy history in Memory between invocations. The same flag sets `TACTUS_SHORT_RUN_SESSION=true` in the runtime. The session id then names the agent, so choose one and keep it. The runtime stamps the current time, in seconds, into the procedure input named by `TACTUS_CLOCK_INPUT_NAME` (default `now_epoch`) when an invocation does not carry one, so a scheduled tick needs no clock of its own. In Memory the session is stored as `<procedure file name without .tac>-<runtime session id>`. [Reactive Agents from Short Runs](29-reactive-agents.qmd#running-on-agentcore) shows the deploy and invoke commands and where ticks come from.
 
 ### Children
 
