@@ -52,6 +52,8 @@ book:
         - chapters/18-cost-and-performance.qmd
         - chapters/19-error-handling.qmd
         - chapters/20-deployment-patterns.qmd
+        - chapters/27-runtime-hosts.qmd
+        - chapters/28-reactive-procedures.qmd
     - part: "Part VIII: Policy and Safety"
       chapters:
         - chapters/26-policy.qmd
