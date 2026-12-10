@@ -8,7 +8,8 @@
 - Storage backends (memory, file, custom)
 - HITL handler implementations
 - Scaling considerations
-- Runtime hosts: [Runtime Hosts](27-runtime-hosts.qmd) covers running the same procedure locally, on a durable Lambda function and on AgentCore, and [Reactive Procedures](28-reactive-procedures.qmd) covers procedures that stay running and react to events
+- Runtime hosts: [Runtime Hosts](27-runtime-hosts.qmd) covers running the same procedure locally, on plain Lambda, on a durable Lambda function and on AgentCore, and how to choose between them
+- Reactive agents: [Reactive Agents from Short Runs](29-reactive-agents.qmd) builds an agent that reacts to events from one short run per event, and [Always-On Reactive Procedures](28-reactive-procedures.qmd) covers the optional design where one process stays up
 - Monitoring and observability
 
 ## One-Tool Programmable Gateway

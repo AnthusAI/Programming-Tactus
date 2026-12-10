@@ -1,0 +1,527 @@
+# Reactive Agents from Short Runs
+
+A reactive agent answers events as they arrive: an email, a webhook, a tick of a clock. The obvious way to build one is a program that starts once and stays up, waiting. Tactus offers a plainer way. Each event starts one ordinary run of an ordinary procedure. The run loads what the agent remembers, handles the event, saves what it should remember, and exits. Nothing stays running between events, and from the outside the series of runs behaves like one agent that has been working all day.
+
+This chapter builds one such agent step by step. It is a support desk that answers customer emails, refunds orders, and raises an alarm when the mail goes quiet. By the end you will know what a session keeps, how to handle timers, how policy follows the agent from run to run, which host to put it on, and what to do when a single event needs to pause.
+
+You do not need a durable function or a reactive event loop for any of this. They solve different problems, and the last sections of this chapter say when each one is worth having.
+
+::: {.callout-warning}
+## Preview
+
+The `--session` option, the `ShortRunHost` class, the plain Lambda entry point and the `--short-run-session` flag for AgentCore are new in the Tactus repository. They are not in the release the rest of this book was last checked against (0.54.0), so names and flags can still change. The commands in this chapter that use a model were run with `--mock-all`, which replaces every agent with a stand-in. Where a statement needs a real model, the text says so.
+:::
+
+## The Idea in One Minute
+
+Handle two emails for the same customer, as two separate runs:
+
+```bash
+tactus run desk.tac --session support-desk \
+  --param kind=email --param id=m-1 --param from=ada@example.org \
+  --param subject="Refund please" --param body="Order A100 arrived broken." \
+  --param now_epoch=1700000000
+
+tactus run desk.tac --session support-desk \
+  --param kind=email --param id=m-2 --param from=ada@example.org \
+  --param subject="Any news?" --param body="Did you refund my order?" \
+  --param now_epoch=1700000300
+```
+
+The second command is a new process, yet it can answer from the first email, because runs that share a `--session` name share three things:
+
+| Kept between runs of a session | How |
+|---|---|
+| `State` | Everything you `State.set` is saved when the run ends and loaded when the next run starts. |
+| Each agent's conversation history | The newest 100 messages per agent are saved and put back in front of the next run's messages. `--session-history-limit` changes the number. |
+| Policy history | Policy sees every earlier run, so a rule such as "one refund per order in 24 hours" holds across runs. Events older than the longest policy window are dropped after each run. |
+
+Some things are not kept, on purpose:
+
+| Not kept | Why |
+|---|---|
+| Lua local variables | The process is gone. Anything you want next time goes in `State`. |
+| Checkpoints | Every run starts with a fresh checkpoint log, so a finished run is never replayed by the next one. A run that paused keeps its checkpoints and is resumed instead. A run that failed leaves none behind, so the retry starts clean. |
+| Tool call history within a run | `Tool.called` and its relatives see the current run only. |
+
+Without `--session`, `tactus run` behaves as it always has. A named session stores its data in file storage under `.tac/storage`, or under `--storage-path`. Give two different agents two different session names.
+
+Whether the second reply actually mentions the refund depends on a real model reading the saved conversation, so that part cannot be shown without a model key. What can be shown, and is shown below, is exactly what is saved and what the procedure does with it.
+
+## Step 1: One Event, One Decision
+
+Start with the smallest useful procedure. Its input describes one event, and its output says what to send. It does not send anything itself.
+
+```lua
+local done = require("tactus.tools.done")
+
+desk = Agent {
+    provider = "openai",
+    model = "gpt-6-luna",
+    system_prompt = [[You work a support inbox. Customers write about orders.
+Reply to the customer in two sentences, then call done with the reply.]],
+    tools = { done }
+}
+
+Procedure {
+    input = {
+        from = field.string{required = true},
+        subject = field.string{required = true},
+        body = field.string{required = true}
+    },
+    output = {
+        reply_to = field.string{required = true},
+        reply_body = field.string{required = true}
+    },
+    function(input)
+        local turn = desk({
+            message = "Email from " .. input.from .. "\nSubject: " .. input.subject .. "\n\n" .. input.body
+        })
+        local reply_body = tostring(turn.output or "")
+        if reply_body == "" then
+            reply_body = ((done.last_call() or {}).args or {}).reason or ""
+        end
+        return { reply_to = input.from, reply_body = reply_body }
+    end
+}
+```
+
+Save this as `desk.tac` and add a specification so that it can be tested without a model:
+
+```lua
+Specifications([[
+Feature: One email, one reply
+
+  Scenario: An email is answered
+    Given the input from is "ada@example.org"
+    And the input subject is "Refund please"
+    And the input body is "Order A100 arrived broken."
+    And the agent "desk" calls tool "done" with args {"reason": "We are sorry. A refund is on its way."}
+    And the agent "desk" responds with "We are sorry. A refund is on its way."
+    When the procedure runs
+    Then the procedure should complete successfully
+    And the output reply_to should be ada@example.org
+]])
+```
+
+```bash
+tactus test desk.tac --mock
+```
+
+The scenario passes. To see the procedure run end to end without a model, mock every agent:
+
+```bash
+tactus run desk.tac --no-sandbox --mock-all \
+  --param from=ada@example.org --param subject="Refund please" \
+  --param body="Order A100 arrived broken."
+```
+
+The result is `{'reply_to': 'ada@example.org', 'reply_body': 'Mocked response from desk'}`. The reply text is the stand-in's, which is why this is a check of the plumbing and not of the agent.
+
+This procedure has one habit worth keeping. It returns a decision, "send this reply to this person", and leaves the sending to whatever started it. Delivery, retries and rate limits then live in the host, where you can see them, and the procedure stays easy to test.
+
+## Step 2: Event Ids and State
+
+Real hosts deliver events at least once. A queue may hand you the same email twice, and a retry after a failure delivers an event that was half handled. Without a defense the customer gets two replies and, worse, two refunds.
+
+The defense is an event id. Each event carries an `id`, and the procedure remembers the ids it has handled in `State`. The procedure also takes the time as input, because a run that reads the clock cannot be repeated in a test.
+
+```lua
+local REMEMBERED_EVENT_COUNT = 200
+
+local function remember_event_id(event_id)
+    local remembered_event_ids = State.get("remembered_event_ids") or {}
+    table.insert(remembered_event_ids, event_id)
+    while #remembered_event_ids > REMEMBERED_EVENT_COUNT do
+        table.remove(remembered_event_ids, 1)
+    end
+    State.set("remembered_event_ids", remembered_event_ids)
+end
+
+local function event_was_already_handled(event_id)
+    local remembered_event_ids = State.get("remembered_event_ids") or {}
+    for _, remembered_event_id in ipairs(remembered_event_ids) do
+        if remembered_event_id == event_id then
+            return true
+        end
+    end
+    return false
+end
+```
+
+The procedure gains two inputs, `id` and `now_epoch`, an `action` output, and a check at the top:
+
+```lua
+    function(input)
+        if event_was_already_handled(input.id) then
+            return { action = "duplicate", reply_to = "", reply_body = "" }
+        end
+        State.set("last_email_epoch", input.now_epoch)
+        State.increment("emails_handled")
+        local turn = desk({
+            message = "Email from " .. input.from .. "\nSubject: " .. input.subject .. "\n\n" .. input.body
+        })
+        local reply_body = tostring(turn.output or "")
+        if reply_body == "" then
+            reply_body = ((done.last_call() or {}).args or {}).reason or ""
+        end
+        remember_event_id(input.id)
+        return { action = "replied", reply_to = input.from, reply_body = reply_body }
+    end
+```
+
+Two details matter. The id is remembered after the work, so an event that failed in the middle is handled again on retry instead of being skipped. And the list is capped at 200, so `State` stays small however long the agent lives.
+
+Send the same email id twice and a different one after it, all to one session:
+
+```bash
+tactus run desk.tac --session support-desk --no-sandbox --mock-all \
+  --param from=ada@example.org --param subject=x --param body=y \
+  --param id=m-1 --param now_epoch=1700000000
+```
+
+Running it again with `id=m-1` and `now_epoch=1700000100` returns `{'action': 'duplicate', 'reply_body': '', 'reply_to': ''}`. A third run with `id=m-2` and `now_epoch=1700000300` is answered again. The saved state shows what the runs agreed on:
+
+```bash
+jq .state .tac/storage/support-desk.json
+```
+
+```json
+{
+  "last_email_epoch": 1700000300,
+  "emails_handled": 2,
+  "remembered_event_ids": [
+    "m-1",
+    "m-2"
+  ]
+}
+```
+
+Only two emails were handled, because the duplicate returned before it touched anything.
+
+## Step 3: The Session and What Is Kept
+
+The same file holds the agent's conversation. With the three runs above, the saved history for the agent `desk` has four messages, one user message and one reply for each of the two emails that were handled:
+
+```bash
+jq -c '.agent_histories.desk[]' .tac/storage/support-desk.json
+```
+
+```json
+{"role":"user","content":"Email from ada@example.org\nSubject: x\n\ny"}
+{"role":"assistant","content":"Mocked response from desk"}
+{"role":"user","content":"Email from ada@example.org\nSubject: x\n\ny"}
+{"role":"assistant","content":"Mocked response from desk"}
+```
+
+On the next run these messages are put back in front of the new email, so a real model sees the earlier exchange as part of the conversation. That is how "did you refund my order?" can be answered without the customer repeating anything.
+
+The saved amount is bounded. Only the newest messages are kept, and `--session-history-limit` sets how many. Running the same session once more with `--session-history-limit 2` leaves two messages in the file, not six. A saved history always starts at a user message, so a tool's reply never loses the call it answers.
+
+Two sessions never share anything. Giving the same file a different `--session` name, or a different `--storage-path`, starts a fresh agent with empty `State` and no history.
+
+## Step 4: Ticks and Silence
+
+A short run cannot wake itself. A timer is therefore an event like any other: the host's scheduler sends a **tick**, and the procedure decides what the tick means. The support desk uses ticks to notice that no email has arrived for fifteen minutes.
+
+```lua
+local SILENCE_LIMIT_SECONDS = 900
+
+local function handle_tick(input)
+    local last_email_epoch = State.get("last_email_epoch")
+    local silence_alarm_raised = State.get("silence_alarm_raised")
+    if last_email_epoch ~= nil and not silence_alarm_raised
+        and input.now_epoch - last_email_epoch >= SILENCE_LIMIT_SECONDS then
+        State.set("silence_alarm_raised", true)
+        return {
+            action = "alarm",
+            reply_to = "ops@example.com",
+            reply_body = "No email for " .. (input.now_epoch - last_email_epoch) .. " seconds."
+        }
+    end
+    return { action = "idle", reply_to = "", reply_body = "" }
+end
+```
+
+The procedure takes a `kind` input, `"email"` or `"tick"`, and branches on it:
+
+```lua
+    function(input)
+        if input.kind == "tick" then
+            return handle_tick(input)
+        end
+        return handle_email(input)
+    end
+```
+
+Here `handle_email` is the body from step 2 with one more line, `State.set("silence_alarm_raised", false)`, so that a fresh email lets a later silence raise the alarm again. The complete file, with the refund tool and the policy of the next step, is `examples/87-short-run-support-agent.tac` in the Tactus repository.
+
+Handle one email at 1700000000, then send ticks:
+
+```bash
+tactus run desk.tac --session support-desk --no-sandbox --mock-all \
+  --param kind=tick --param now_epoch=1700003600
+```
+
+The tick arrives 3,600 seconds after the email, so the result is `{'action': 'alarm', 'reply_to': 'ops@example.com', 'reply_body': 'No email for 3600 seconds.'}`. A second tick at `now_epoch=1700003700` returns `{'action': 'idle', ...}`, because the alarm was already raised and the flag is saved. One silence raises one alarm.
+
+The same pattern covers every timer you might want. A morning digest is a tick that checks whether it is past 08:00 and whether today's digest has gone out. A follow-up after three days of silence is a tick that compares `now_epoch` with a saved timestamp. Send a tick every minute or so. A tick that finds nothing to do costs one very short run.
+
+Notice that the tick returns an `alarm` action addressed to the operations team. The procedure still sends nothing. The host reads the result and decides how to deliver it.
+
+## Step 5: Policy Across Runs
+
+Policy history is saved with the session, so a rule can look back over every earlier run. This is the part of the design that is easy to underrate: a refund limit that only counted refunds within one run would be no limit at all, because each email is a separate run.
+
+The procedure below has one agent and one refund tool. Its policy forbids refunding an order that was already refunded within the last 24 hours. The `Mocks` block scripts the agent so that it asks for the refund every time, which lets the example run without a model.
+
+```lua
+local done = require("tactus.tools.done")
+
+refund = Tool {
+    description = "Refund an order",
+    input = { order_id = field.string{required = true} },
+    function(arguments)
+        return "Refunded order " .. arguments.order_id
+    end
+}
+
+Mocks {
+    desk = {
+        tool_calls = {
+            {tool = "refund", args = {order_id = "A100"}},
+            {tool = "done", args = {reason = "Refund processed."}}
+        },
+        message = "Refund processed."
+    }
+}
+
+desk = Agent {
+    provider = "openai",
+    model = "gpt-6-luna",
+    system_prompt = "Refund the order the customer names, then call done.",
+    tools = { refund, done }
+}
+
+Policy([[
+@id("baseline")
+permit (principal, action, resource);
+
+@id("one_refund_per_order_per_day")
+forbid (principal, action == Tactus::Action::"refund", resource)
+when temporal {
+    formerly within 24h Tactus::Action::"refund"::response{ input.order_id: context.input.order_id }
+};
+]])
+
+Procedure {
+    function(input)
+        desk({message = "Please refund order A100."})
+        return { finished = true }
+    end
+}
+```
+
+Run it twice as two runs of one session:
+
+```bash
+tactus run refund-once.tac --session refund-demo --no-sandbox --mock-all
+tactus run refund-once.tac --session refund-demo --no-sandbox --mock-all
+```
+
+The first run logs `Policy allow refund (author: baseline)`. The second logs `[POLICY] Restored 6 policy events from the paused run` and then `[POLICY] deny refund requested by agent desk`: the rule found the earlier refund in the saved history, so the tool did not run. The agent is told which rule denied it and can choose something else, such as replying that the order was already refunded.
+
+The log line says "paused run" even when the earlier run finished. It is the same restore path that a run resumed after a pause uses.
+
+The history is pruned after each run to the longest `within` window in your policies, so the session does not grow with the agent's age. This is why every temporal rule should carry a `within` window. A rule with no window cannot be pruned, so the full history is kept forever. Policy itself is covered in [Policy](26-policy.qmd).
+
+## Step 6: Choosing Where It Runs
+
+A short-run agent needs three things from where it runs. Tactus supplies the procedure side on every host. You choose how the other three are provided:
+
+| Need | What it means | Local | Plain Lambda | AgentCore |
+|---|---|---|---|---|
+| **Saved state** | Where State, history and policy history live between runs | File storage | A DynamoDB table | AgentCore Memory |
+| **A clock** | Something that sends ticks | cron, a loop, a small script | EventBridge Scheduler into the queue | EventBridge Scheduler, or your own caller |
+| **One event at a time** | Two events for one agent must not run together | A file lock | An SQS FIFO queue, with the session id as the message group | The runtime serializes invocations of one session |
+
+The last row is a safety rule, not a nicety. If two runs of one session overlapped, both would load the same saved state, and the later save would overwrite the earlier one. Every host below prevents that. If you build your own host, build that first.
+
+### Running Locally
+
+`tactus run --session` is the whole local host. Put it behind whatever delivers your events: a mail filter that runs a command, a webhook script, a cron entry for ticks. Wrap every invocation of a session in the same `flock` so that events run one at a time:
+
+```bash
+* * * * * cd /srv/desk && flock .tac/desk.lock tactus run desk.tac --session support-desk --param kind=tick --param now_epoch=$(date +%s)
+```
+
+The `.tac` directory must exist before `flock` can create its lock file inside it. A run with `kind=tick` but no `now_epoch` fails with an execution error, because the input is required, so the cron entry must supply the time.
+
+When you write the host yourself, in Python, `ShortRunHost` handles one event per call, with a lock and your choice of storage:
+
+```python
+from pathlib import Path
+from tactus.adapters.file_storage import FileStorage
+from tactus.session import FileSessionLock, ShortRunHost
+
+storage_directory = Path(".tac/desk")
+host = ShortRunHost(
+    Path("desk.tac"),
+    FileStorage(storage_dir=str(storage_directory)),
+    FileSessionLock(storage_directory / "locks"),
+)
+
+outcome = host.handle("support-desk", {
+    "kind": "email", "id": "m-1", "from": "ada@example.org",
+    "subject": "Refund please", "body": "Order A100 arrived broken.",
+    "now_epoch": 1700000000,
+})
+if outcome.completed:
+    print(outcome.result["reply_body"])
+```
+
+`handle` returns a `ShortRunOutcome` with `completed`, `result` (the procedure's output), `status`, and `error` for a failure. Pass `mock_all_agents=True` to `ShortRunHost` to run without a model, which is how the host was checked for this chapter. The Tactus repository has a complete small host, `examples/short-run/local_host.py`, with three commands. `send` handles one event, `tick` sends a clock tick, and `watch` reads one JSON event per line from standard input and sends a tick every interval while it waits.
+
+```bash
+python examples/short-run/local_host.py send '{"kind": "email", "id": "m-1", "from": "ada@example.org", "subject": "Refund please", "body": "Order A100 arrived broken."}'
+python examples/short-run/local_host.py tick
+python examples/short-run/local_host.py watch --interval 60 < events.jsonl
+```
+
+Add `--mock` to try these without a model. The host stamps `now_epoch` for you. Each command prints one JSON outcome, for example:
+
+```json
+{"session_id": "support-desk", "status": "COMPLETED", "result": {"reply_to": "", "action": "idle", "reply_body": ""}}
+```
+
+### Running on AgentCore
+
+AgentCore is the default AWS host for agents, and short-run reactive agents suit it best. A run spends nearly all its time waiting on a model, and AgentCore does not bill for CPU during that wait. A session can run for up to eight hours, and Memory, a Gateway with policy, and identity come with the service. [Runtime Hosts](27-runtime-hosts.qmd) has the full comparison.
+
+One AgentCore runtime session is one agent. Deploy with `--short-run-session` and every invocation of a session becomes one short run:
+
+```bash
+tactus agentcore package desk.tac --output desk.zip
+tactus agentcore deploy desk.zip --procedure procs/desk.tac \
+    --runtime-role <role-arn> --bucket <bucket> --region us-east-2 \
+    --env OPENAI_API_KEY --short-run-session
+tactus agentcore invoke '{"input": {"kind": "email", "id": "m-1", "from": "ada@example.org", "subject": "Refund please", "body": "Order A100 arrived broken.", "now_epoch": 1700000000}}' \
+    --session support-desk-0000000000000000000000000001
+```
+
+The runtime session id is the agent's identity. AgentCore requires at least 33 characters, so give each agent a long, stable id and keep using it. State, history and policy history live in AgentCore Memory, and the runtime serializes invocations of one session. Ticks come from an EventBridge schedule that invokes the same session. The flags above are the ones `tactus agentcore deploy --help` lists. Running the commands needs an AWS account, roles and a bucket, so they were not run for this chapter.
+
+### Running on Plain Lambda
+
+Plain Lambda is the lightest option, with native triggers and very short cold starts. An SQS FIFO queue and a DynamoDB table supply the lock and the memory. The ready-made entry point is `tactus.session.lambda_handler.handler`, configured like this:
+
+| Piece | Setting |
+|---|---|
+| Function handler | `tactus.session.lambda_handler.handler` |
+| `TACTUS_PROCEDURE_PATH` | The procedure file packaged with the function |
+| `TACTUS_SESSION_TABLE` | A DynamoDB table with string keys `inbox_id` (partition) and `record_key` (sort) |
+| `TACTUS_CLOCK_INPUT_NAME` | Optional. The input that receives the current time, `now_epoch` by default. An empty value turns it off. |
+| Event source | An SQS FIFO queue with **report batch item failures** on |
+| Message | `{"session_id": "support-desk", "input": {...}}`, sent with `MessageGroupId` set to the session id |
+
+The queue is the one-at-a-time guarantee, because SQS FIFO never delivers a second message of a group while the first is in flight. A message that fails is redelivered in order and, after the queue's retry limit, lands in the dead-letter queue. Because delivery is at least once, the procedure must ignore an event id it has handled, which step 2 already does.
+
+The function fills in `now_epoch` itself when the message does not carry one, so a tick is the smallest message there is:
+
+```json
+{"session_id": "support-desk", "input": {"kind": "tick"}}
+```
+
+EventBridge Scheduler puts that message on the queue every minute. You can also invoke the function directly with the same JSON, which is handy for a first test. When the handler finishes a batch it reports every message from the first failure onward as failed, so that the queue redelivers them in order. A run that pauses counts as not finished, which is why a pausing procedure does not belong on plain Lambda. The handler was exercised for this chapter against a stand-in for the DynamoDB table, with agents mocked, for a direct invocation and an SQS-shaped batch. It was not run on AWS. A working CDK stack, `TactusShortRunDesk`, is in `deploy/aws-cdk/` of the Tactus-examples repository.
+
+One item holds the whole session in DynamoDB, and an item is limited to 400 KB. At the default of 100 saved messages per agent that is comfortable for chat-sized messages. If your agents exchange long documents, lower the saved history limit or keep the documents out of the conversation.
+
+## Step 7: Keeping a Long-Lived Agent Small
+
+An agent that has run for a year must not carry a year of history. Three things grow, and each has its own limit:
+
+- **Conversation.** Only the newest messages are saved. Raise or lower `--session-history-limit` (or `saved_history_message_limit` in Python) to trade memory for cost. The model also sees only what the agent's `message_history` filter allows, so you can limit the prompt to less than the saved amount.
+- **State.** Yours to bound. Cap lists, as step 2 caps event ids, and store counters, flags and timestamps rather than logs.
+- **Policy history.** Pruned after each run to the longest `within` window. Give every temporal rule a window.
+
+When the agent should remember more than a window of messages, summarize. Have a run ask the agent for a summary of the conversation, store the summary in `State`, and put it in the system prompt of later runs. The summary is then explicit state that you can read, test and correct, which a long raw history is not.
+
+## What Can Go Wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The agent forgets between runs | The runs used different session names, or no `--session` | Use one name per agent everywhere |
+| Two events overwrite each other | Runs overlapped | Add the lock for your host: a file lock, a FIFO queue, or the runtime session |
+| A reply goes out twice | The event was delivered twice | Ignore event ids you have handled, and make the host's send idempotent |
+| A tick fails with an input error | The host did not pass `now_epoch` | Have the host, or the Lambda entry point, supply the time |
+| A run is slow | It loads a very large state or history | Lower the history limit and cap `State` |
+| A policy limit does not hold across emails | The runs used different sessions, or the rule has no `within` window | Share the session, and give the rule a window |
+
+## When a Single Event Needs Durability
+
+Most events finish in seconds. If handling one event needs a person's approval or a long wait, that event's run can pause like any procedure: call `Human.approve`, `Procedure.defer` or `Procedure.await_children` inside the handler. The run reports a waiting status, keeps its checkpoints, and the host resumes it later.
+
+You can see the waiting status from a `ShortRunHost`. This procedure defers until a date:
+
+```lua
+Procedure {
+    input = { order_id = field.string{required = true} },
+    output = { resumed = field.boolean{required = true} },
+    function(input)
+        State.increment("handled_runs")
+        Procedure.defer({
+            key = "wait-for-warehouse-" .. input.order_id,
+            resume_at = "2030-01-01T00:00:00Z",
+            reason = "wait for the warehouse to confirm"
+        })
+        return { resumed = true }
+    end
+}
+```
+
+Handling an event for it with `host.handle("warehouse-desk", {"order_id": "A100"})` returns an outcome that is not completed, and `outcome.status` and `outcome.waiting_status` are both `WAITING_FOR_TIME`. Handling another event for the same session while the date is still in the future returns the same status.
+
+What resumes the run depends on the host. On AgentCore, you invoke the same session with a `resume` payload, or an EventBridge schedule that the runtime created does it. On Lambda you run the procedure as a durable function, which pauses and resumes natively. Events that arrive for the same session while it is paused wait their turn behind the paused run. The difference between pausing a run and reacting to events is the subject of [Runtime Hosts](27-runtime-hosts.qmd).
+
+## When to Use What
+
+Three questions have independent answers, and mixing them up is the most common source of confusion.
+
+| Question | Options |
+|---|---|
+| Where does the procedure run? | Local, plain Lambda, Lambda durable function, AgentCore |
+| Does one run need to pause and resume? | Durability: `Human.*`, `Procedure.defer`, `Procedure.await_children` |
+| Does the agent react to events over time? | Short runs (this chapter), or a [reactive procedure](28-reactive-procedures.qmd) |
+
+| | Short-run agent | Reactive procedure | Durable function |
+|---|---|---|---|
+| What it is | One normal run per event | One process that stays up and runs `On.event` rules | One run that can pause for days and resume with its local context |
+| Between events | Nothing runs | The process waits | Not applicable |
+| You write | An ordinary procedure | `Inbox`, `On.event`, `On.timer`, `On.silence`, `Outbox` | An ordinary procedure |
+| Lua locals survive | No, use `State` | Yes, while the process lives | Yes |
+| Best for | Most agents on most hosts | A process you run and watch yourself, with rules you want to inspect | A procedure that pauses partway for a person or a date |
+
+Use short runs unless you have a reason not to. They run on every host, they need no process that stays up, and a failure affects one event. Use a reactive procedure when you run and watch the process yourself and want its rules to be inspectable, dry-runnable and testable without a model. Use a durable function when one specific step in the middle of one specific task has to wait for days.
+
+These combine freely. A short-run agent can run locally, on AgentCore or on Lambda, and a single event's run can itself be durable.
+
+## Summary
+
+**Key takeaways:**
+
+- A reactive agent can be built from short runs: each event starts one ordinary run that loads a named session, handles the event, saves and exits
+- A session keeps `State`, each agent's saved conversation history and the policy history. It does not keep Lua locals or checkpoints from a finished run
+- A procedure for short runs takes one event as input and returns one decision, takes the time as input, remembers handled event ids, and keeps `State` small
+- A timer is a tick sent by the host's scheduler, and the procedure decides what it means
+- Policy rules with a `within` window hold across runs, and the history is pruned to the longest window
+- The host supplies saved state, a clock and one-event-at-a-time. On AWS, AgentCore is the default host for agents, and plain Lambda suits light handlers wired to SQS
+- A single event that must wait pauses like any procedure and is resumed by the host
+
+**Best practices:**
+
+- Give every agent its own session name, and keep it stable
+- Return a decision and let the host deliver it
+- Ignore event ids you have already handled, and remember the id after the work is done
+- Pass the time in as input so that runs and tests are repeatable
+- Cap every list in `State` and give every temporal policy rule a `within` window
+- Test with `tactus test --mock` and `--mock-all` first, and use a real model only to check the agent's judgment

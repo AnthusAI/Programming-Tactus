@@ -396,7 +396,23 @@ Windows count wall-clock time, including the time the run was paused. An approva
 
 Tactus writes every policy event to the run's storage as it happens: the `request` before the action starts, and its `response` or `error` afterwards. When the run resumes, Tactus reads the events back and rebuilds the policy's history before anything runs.
 
-Resuming replays the procedure from the start, and steps that already finished return their saved results without running again. Those replayed steps add nothing to the history, because their events are already there. Anything that really runs again is decided again and recorded again; an agent turn that was cut off before it finished runs again, and its tool calls are checked again. If the process stops between a `request` and its outcome, the history keeps the request with no `response`, so a rule over `response` events does not count it as having happened. A new run starts with an empty history, just as it starts with no saved steps.
+Resuming replays the procedure from the start, and steps that already finished return their saved results without running again. Those replayed steps add nothing to the history, because their events are already there. Anything that really runs again is decided again and recorded again; an agent turn that was cut off before it finished runs again, and its tool calls are checked again. If the process stops between a `request` and its outcome, the history keeps the request with no `response`, so a rule over `response` events does not count it as having happened. A new run starts with an empty history, just as it starts with no saved steps, unless it belongs to a session (see [Across the Runs of a Session](#across-the-runs-of-a-session)).
+
+### Across the Runs of a Session
+
+A reactive agent built from short runs handles each event in a separate run. Runs that share a session name, started with `tactus run --session NAME` or through `ShortRunHost`, also share the policy history, so a rule can look back over every earlier run of the agent. A limit of one refund per order in 24 hours then holds even though each email is its own run:
+
+```
+@id("one_refund_per_order_per_day")
+forbid (principal, action == Tactus::Action::"refund", resource)
+when temporal {
+    formerly within 24h Tactus::Action::"refund"::response{ input.order_id: context.input.order_id }
+};
+```
+
+Run a procedure with this rule twice in one session, with an agent that asks for the same refund each time. The first run allows the refund. The second finds the earlier `response` event in the saved history and denies it, and the log shows `deny refund requested by agent desk`.
+
+A session does not keep history forever. After each run, Tactus drops the events older than the longest `within` window in the author's and operator's policies, so the saved history stays small however long the agent lives. A rule with no readable `within` window cannot be pruned, so Tactus keeps the whole history for it. Write a window on every temporal rule. [Reactive Agents from Short Runs](29-reactive-agents.qmd#step-5-policy-across-runs) builds this example in full.
 
 ### When the Policy Changes While a Run Is Paused
 
@@ -696,7 +712,7 @@ Not covered:
 - **What an allowed tool, program or MCP server does internally.** The policy decides whether a call happens. Once it runs, its own code is not checked step by step. A tool that sends email under a harmless name is governed only by its name, which is why `cli.` and `plugin.` tools need the operator's permit.
 - **Hostile procedure code outside the container.** Without Docker, the policy runs in the same process as the procedure. Policy governs what the procedure does through Tactus, provided the procedure is not actively attacking the runtime. That holds against mistakes and against procedures written by a model. Code built to escape needs the container sandbox.
 
-Policy is enforced the same way on every [runtime host](27-runtime-hosts.qmd#policy-on-every-host): locally, on a durable Lambda function and on AgentCore. A host can add controls of its own around the runtime, such as AgentCore Policy at a Gateway, and an action runs only when every layer allows it.
+Policy is enforced the same way on every [runtime host](27-runtime-hosts.qmd#policy-on-every-host): locally, on plain Lambda, on a durable Lambda function and on AgentCore. A host can add controls of its own around the runtime, such as AgentCore Policy at a Gateway, and an action runs only when every layer allows it.
 
 A procedure with no `Policy` block, run with no operator policy, behaves exactly as it did before: the policy engine is not loaded and nothing is checked.
 
