@@ -12,10 +12,10 @@ This chapter covers what a host is, what stays the same on every host, how the h
 
 Choosing a host does not make an agent reactive, and making an agent reactive does not require a particular host. A reactive agent built from short runs can run on any of the four, and a procedure that pauses for an approval does not have to be reactive at all.
 
-::: {.callout-warning}
-## Preview
+::: {.callout-note}
+## Available in Tactus 0.55.0
 
-The durable Lambda host and the AgentCore host are built and have been run on real AWS accounts, but they are not part of a released version of Tactus yet. They live in open pull requests on [AnthusAI/Tactus](https://github.com/AnthusAI/Tactus): the durable Lambda adapter in pull request 145 and the AgentCore adapter in draft pull request 148, which builds on it. The plain Lambda entry point and the session support that short runs need are newer still, and were checked locally but not on AWS. Names, flags and limits in this chapter come from those branches and can still change before they are merged. The local host is the released behavior.
+The durable Lambda host and the AgentCore host ship in Tactus 0.55.0, as the optional extras `tactus[aws-durable]` and `tactus[agentcore]`, and both have been run on real AWS accounts. The plain Lambda entry point and the session support that short runs need were checked locally but not on AWS. The local host is in every release.
 :::
 
 ## What a Host Is
@@ -37,39 +37,7 @@ Tactus does not depend on AWS. The adapters are optional extras, `tactus[aws-dur
 
 This procedure drafts an announcement, asks a person to approve it with a one-day timeout, and then waits out a cooling-off date before returning. It is the example the Tactus repository uses for both cloud hosts:
 
-```lua
-Procedure {
-    input = {
-        topic = field.string{required = true},
-        cooling_off_until = field.string{default = "2030-01-01T00:00:00Z"}
-    },
-    output = {
-        approved = field.boolean{required = true},
-        announcement = field.string{required = true}
-    },
-    function(input)
-        local draft_turn = drafter({message = "Draft a two sentence announcement about: " .. input.topic})
-        local draft = tostring(draft_turn.output)
-
-        local approved = Human.approve({
-            message = "Publish this announcement? " .. draft,
-            timeout = 86400,
-            default = false
-        })
-
-        if not approved then
-            return { approved = false, announcement = "" }
-        end
-
-        Procedure.defer({
-            key = "cooling-off",
-            resume_at = input.cooling_off_until,
-            reason = "wait out the cooling-off period before publishing"
-        })
-
-        return { approved = true, announcement = draft }
-    end
-}
+```lua {file="code/chapter-27/85-durable-long-running.tac" show-path="true"}
 ```
 
 It has three steps that matter: an agent turn, a person's approval, and a timed wait. Run its specifications with no model and no cloud account:
@@ -390,7 +358,7 @@ A run that waits a day for a person costs close to nothing on either durable fun
 - On Lambda the service owns replay and a waiting run is a suspended function. On AgentCore, Tactus replays its own steps from Memory and a waiting run is an outcome you answer by invoking the session again
 - AgentCore is the default AWS host for agents, a durable function is for workflows with long pauses, and plain Lambda is for light event handlers with native triggers
 - Dogwood policy is enforced in the runtime on every host. AgentCore Policy, at a Gateway, is an extra layer, and every layer must allow an action
-- The cloud hosts are optional extras and are in preview. Tactus is not tied to AWS, and most procedures run without Docker
+- The cloud hosts are optional extras that ship in Tactus 0.55.0. Tactus is not tied to AWS, and most procedures run without Docker
 
 **Best practices:**
 

@@ -6,10 +6,10 @@ This chapter builds one such agent step by step. It is a support desk that answe
 
 You do not need a durable function or a reactive event loop for any of this. They solve different problems, and the last sections of this chapter say when each one is worth having.
 
-::: {.callout-warning}
-## Preview
+::: {.callout-note}
+## Available in Tactus 0.55.0
 
-The `--session` option, the `ShortRunHost` class, the plain Lambda entry point and the `--short-run-session` flag for AgentCore are new in the Tactus repository. They are not in the release the rest of this book was last checked against (0.54.0), so names and flags can still change. The commands in this chapter that use a model were run with `--mock-all`, which replaces every agent with a stand-in. Where a statement needs a real model, the text says so.
+The `--session` option, the `ShortRunHost` class, the plain Lambda entry point and the `--short-run-session` flag for AgentCore ship in Tactus 0.55.0. The commands in this chapter that use a model were run with `--mock-all`, which replaces every agent with a stand-in. Where a statement needs a real model, the text says so.
 :::
 
 ## The Idea in One Minute

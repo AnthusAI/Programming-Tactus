@@ -15,88 +15,17 @@ A normal procedure runs once, returns, and exits. A reactive procedure stays run
 
 A reactive procedure is still an ordinary `.tac` file with no host in it. It runs locally, embedded in a Python service, or as a long-lived AWS Lambda durable function that costs nothing while it waits. See [Runtime Hosts](27-runtime-hosts.qmd) for what a host is.
 
-::: {.callout-warning}
-## Preview
+::: {.callout-note}
+## Available in Tactus 0.55.0
 
-Reactive procedures are built in open pull requests on [AnthusAI/Tactus](https://github.com/AnthusAI/Tactus), not in a released version yet: the local runtime in draft pull request 144, and the Lambda host in draft pull request 146, which builds on it. The Lambda host runs under the durable SDK's local test runner and has not been run against a real AWS account. Names and limits can change before they are merged.
+Reactive procedures ship in Tactus 0.55.0, locally and as a Lambda durable function. The Lambda host and its example stack have been run on real AWS accounts.
 :::
 
 ## The Refund Desk
 
 This procedure answers refund emails, escalates urgent senders, archives everything else, sends a digest of the archive every morning, and raises an alarm if the mail feed goes quiet. It is the whole file, `examples/86-reactive-refund-desk.tac`:
 
-```lua
-Inbox {
-    sources = {"email", "heartbeat"},
-    dedupe_by = "id",
-    when_nothing_matches = "archive",
-    conflict = "all"
-}
-
-Outbox {
-    channels = { email = {pace = "1m"} }
-}
-
-On.event "urgent_escalation" {
-    source = "email",
-    when = all_of(
-        contains_any_ignoring_case("subject", {"chargeback", "lawyer", "urgent"}),
-        never(ends_with_ignoring_case("from", "@example.com"))
-    ),
-    handle = function(event)
-        Outbox.send {
-            channel = "email",
-            id = "escalation-" .. event.id,
-            to = "duty-manager@example.com",
-            body = "Urgent message from " .. event.from .. ": " .. event.subject
-        }
-        return Stop
-    end
-}
-
-On.event "refund_request" {
-    source = "email",
-    when = any_of(
-        contains_any_ignoring_case("subject", {"refund", "money back"}),
-        starts_with_ignoring_case("subject", "re: refund")
-    ),
-    handle = function(event)
-        Outbox.send {
-            channel = "email",
-            id = "refund-reply-" .. event.id,
-            to = event.from,
-            body = "Thanks for writing. We have started your refund and will confirm shortly."
-        }
-    end
-}
-
-On.timer "morning_digest" {
-    every = "1d", at = "08:00", timezone = "America/Los_Angeles",
-    handle = function(timer)
-        local overnight_archived_events = Inbox.archived({since = timer.last_fired})
-        Outbox.send {
-            channel = "email",
-            id = "digest-" .. timer.scheduled_for,
-            to = "support-lead@example.com",
-            body = "Unmatched messages since the last digest: " .. #overnight_archived_events
-        }
-    end
-}
-
-On.silence "mail_feed_went_quiet" {
-    source = "heartbeat",
-    after = "15m",
-    handle = function(silence)
-        Outbox.send {
-            channel = "email",
-            id = "silence-" .. silence.scheduled_for,
-            to = "ops@example.com",
-            body = "No heartbeat for " .. silence.quiet_for
-        }
-    end
-}
-
-Procedure { mode = "reactive" }
+```lua {file="code/chapter-28/86-reactive-refund-desk.tac" show-path="true"}
 ```
 
 Reading it from the top:
