@@ -64,11 +64,11 @@ triage = Decision {
 | `provider_options` | no | Settings passed through to the provider (see [Providers](#providers)) |
 | `timeout_seconds` | no | 30 by default |
 
-The name on the left is the decision's name. `Decision "triage" { ... }` is the same thing written with the name as a string.
+The name on the left is the decision's name. `Decision "triage" { ... }` declares the same thing with the name as a string; fetch it where it is used with `local triage = Decision("triage")`.
 
 `provider` and `model` can be left out of the block when the configuration sets defaults (see [Configuration](#configuration)).
 
-A misspelled field, an unknown provider, a threshold outside 0 to 1 and every other mistake in a block or a question is reported by `tactus validate` before anything runs.
+`tactus validate` checks the block and its questions before anything runs: a misspelled field, an unknown provider or question builder, a threshold outside 0 to 1, levels that are not an ordered list. It does not check mocks, specification steps or policy rules. `tactus test --mock` checks the mocks and steps, and `tactus policy validate` checks the rules against the decision's recorded fields.
 
 ## Questions
 
