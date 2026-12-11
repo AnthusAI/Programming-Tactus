@@ -278,65 +278,9 @@ Notice that the tick returns an `alarm` action addressed to the operations team.
 
 Policy history is saved with the session, so a rule can look back over every earlier run. This is the part of the design that is easy to underrate: a refund limit that only counted refunds within one run would be no limit at all, because each email is a separate run.
 
-The procedure below has one agent and one refund tool, whose `amount` is optional: leaving it out refunds the whole order. Its policy forbids refunding an order that was already refunded within the last 24 hours. The `Mocks` block scripts the agent so that it asks for the refund every time, which lets the example run without a model.
+The procedure below has one agent and one refund tool, whose `amount` is required, so a rule or a cap on the amount always sees a number. Its policy forbids refunding an order that was already refunded within the last 24 hours. The `Mocks` block scripts the agent so that it asks for the refund every time, which lets the example run without a model.
 
-```lua
-local done = require("tactus.tools.done")
-
-Mocks {
-    desk = {
-        tool_calls = {
-            {tool = "refund", args = {order_id = "A100"}},
-            {tool = "done", args = {reason = "Refund processed."}}
-        },
-        message = "Refund processed."
-    }
-}
-
-desk = Agent {
-    provider = "openai",
-    model = "gpt-6-luna",
-    system_prompt = [[You work a support inbox. Customers write about orders.
-Refund an order with the refund tool when the customer asks for one. Leave the amount out to
-refund the whole order. Then call done with reason set to the exact reply to send to the
-customer, written to the customer, in two sentences at most. If the customer asks about an
-earlier message, answer from the conversation so far.]],
-    tools = { done },
-    inline_tools = {
-        {
-            name = "refund",
-            description = "Refund an order",
-            input = {
-                order_id = field.string{required = true},
-                amount = field.number{description = "Leave out to refund the whole order"}
-            },
-            handler = function(arguments)
-                if arguments.amount == nil then
-                    return "Refunded the whole of order " .. arguments.order_id
-                end
-                return "Refunded " .. arguments.amount .. " on order " .. arguments.order_id
-            end
-        },
-    }
-}
-
-Policy([[
-@id("baseline")
-permit (principal, action, resource);
-
-@id("one_refund_per_order_per_day")
-forbid (principal, action == Tactus::Action::"refund", resource)
-when temporal {
-    formerly within 24h Tactus::Action::"refund"::response{ input.order_id: context.input.order_id }
-};
-]])
-
-Procedure {
-    function(input)
-        desk({message = "Please refund order A100."})
-        return { finished = true }
-    end
-}
+```lua {file="code/chapter-29/refund-once.tac" show-path="true"}
 ```
 
 Run it twice as two runs of one session:
@@ -461,13 +405,13 @@ Build the image from the Lambda Python base, Python 3.12 or 3.13, and point its 
 
 ```dockerfile
 FROM public.ecr.aws/lambda/python:3.13
-RUN pip install "tactus[aws]"
+RUN pip install "tactus[aws]>=0.55.0"
 COPY desk.tac ${LAMBDA_TASK_ROOT}/
 ENV TACTUS_PROCEDURE_PATH=desk.tac
 CMD ["tactus.session.lambda_handler.handler"]
 ```
 
-Until a Tactus release contains `tactus.session`, install it from the source branch named in the Tactus-examples README instead of from PyPI. Create the DynamoDB table with the string keys `inbox_id` and `record_key`. Then give the function role these permissions, along with the basic Lambda logging permissions:
+Install `tactus[aws]>=0.55.0` from PyPI. Create the DynamoDB table with the string keys `inbox_id` and `record_key`. Then give the function role these permissions, along with the basic Lambda logging permissions:
 
 | Service | Actions | On |
 |---|---|---|
@@ -495,6 +439,8 @@ EventBridge Scheduler cannot set a deduplication id, so the schedule's target pu
 ```
 
 The Scheduler fills in `<aws.scheduler.scheduled-time>` with the time of each tick.
+
+**Getting the decision out.** A run's decision is in the function's return value and in one CloudWatch line that starts `session <id> ... outcome:`. When the queue triggers the function, nothing receives the return value, so no reply or alarm leaves the function by itself. Choose how the decision reaches a person: have a tool in the procedure send the message (an inline tool or an MCP tool that posts to your mail or chat service, which the policy can then govern like any other action), invoke the function asynchronously with a Lambda destination that sends the result to an SQS queue, SNS topic or EventBridge bus, or read the outcome lines from the logs while you test.
 
 The saved session is two items in the table. Both have the partition key `inbox_id` set to `session#<id>`, where the id is the procedure id, which is the session name for a session. The item with the sort key `metadata` holds the State, the saved conversation and the checkpoints as JSON text in its `document_json` attribute. The item with the sort key `policy` holds the policy history the same way. Allowed calls are not logged on Lambda, only denials are (`[POLICY] deny ...` in CloudWatch), so the `policy` item is where the allows live. Each event in it records the tool call's input.
 
