@@ -8,3 +8,19 @@
 - Environment variables and secrets
 - `.tactus/config.yml` reference
 - Default provider and model settings
+
+## Decision Model Providers
+
+A `Decision` block reads its own provider key and defaults. The keys are `TYPESAFE_API_KEY` for Typesafe's Jev models and `OPENAI_API_KEY` for OpenAI Decisions. `DEFAULT_DECISION_PROVIDER` and `DEFAULT_DECISION_MODEL` let a block leave out `provider` and `model`. In `.tactus/config.yml`:
+
+```yaml
+typesafe:
+  api_key: "..."
+openai:
+  api_key: "..."
+
+default_decision_provider: typesafe
+default_decision_model: jev-1.14.0
+```
+
+See [Decision Models](31-decisions.qmd#configuration).

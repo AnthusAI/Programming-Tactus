@@ -8,3 +8,16 @@
 - Mocking for tests
 - Test isolation
 - Running tests with options
+
+## Decision Steps
+
+A `Decision` has four steps of its own. A scenario can set one question's answer over the decision's mock, and check what was asked and answered:
+
+| Step | Meaning |
+| --- | --- |
+| `Given the decision "D" answers "Q" with V` | This scenario's answer for one question, over the mock's |
+| `Then the decision "D" should be asked exactly N times` | How many calls were made |
+| `Then the decision "D" should not be asked` | No call was made |
+| `Then the answer "Q" of decision "D" should be V` | With a string: the verdict, choice or level. With a number: the probability or score |
+
+[Decision Models](31-decisions.qmd#testing-with-mocks) covers the mock forms these steps work with.
