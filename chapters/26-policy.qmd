@@ -168,7 +168,7 @@ Tool input fields keep their declared types:
 | `field.array` | `Set<String>` | `context.input.tags.contains("vip")` |
 | `field.object`, or a field with no declared type | `String` | `context.input.extra == "abc"` |
 
-Where a field has no more specific type, a text value reaches the policy as it is and any other value as its JSON text. An optional field the agent leaves out reads as empty: `""` for strings, `0` for numbers, `false` for booleans and an empty set for arrays. The tool itself still receives only what the agent sent.
+Where a field has no more specific type, a text value reaches the policy as it is and any other value as its JSON text. An optional field the agent leaves out reads as empty: `""` for strings, `0` for numbers, `false` for booleans and an empty set for arrays. The tool itself still receives only what the agent sent. This means an omitted `field.number` reads as `0`, so a cap such as `amount > 100` does not catch a call that leaves the amount out and lets the tool act on the whole order. Make a field that a cap depends on `required = true`.
 
 An agent call that passes an argument the tool does not declare is denied, because the policy cannot reason about a field it has never seen. The agent sees `Denied by policy (author: input field "cc" is not declared by the tool)`.
 

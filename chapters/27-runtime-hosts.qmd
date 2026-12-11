@@ -15,7 +15,7 @@ Choosing a host does not make an agent reactive, and making an agent reactive do
 ::: {.callout-note}
 ## Available in Tactus 0.55.0
 
-The durable Lambda host and the AgentCore host ship in Tactus 0.55.0, as the optional extras `tactus[aws-durable]` and `tactus[agentcore]`, and both have been run on real AWS accounts. The plain Lambda entry point and the session support that short runs need were checked locally but not on AWS. The local host is in every release.
+The durable Lambda host and the AgentCore host ship in Tactus 0.55.0, as the optional extras `tactus[aws-durable]` and `tactus[agentcore]`, and both have been run on real AWS accounts. The plain Lambda entry point and the session support that short runs need have also been deployed and run on AWS. The local host is in every release.
 :::
 
 ## What a Host Is
