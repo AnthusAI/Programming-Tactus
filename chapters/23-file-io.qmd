@@ -2,86 +2,95 @@
 
 This chapter covers file operations in Tactus, from basic file reading and writing to volume mounting and data format operations.
 
-## In-Sandbox File Operations
+## File Operations Stay in the Procedure's Folder
 
-Where a procedure runs depends on how Tactus is started. `tactus run` uses the Docker sandbox unless you pass `--no-sandbox` or set `sandbox.enabled: false`; the IDE uses Docker when it is available and otherwise runs on the host; and an application that embeds Tactus through `TactusRuntime` never starts a container. The `/workspace` paths and volume mounts in this chapter apply when a procedure runs in the container. In a container the filesystem is ephemeral: files created during execution are destroyed when the container exits, unless they're written to mounted volumes. Without a container, file operations use the paths as written, relative to the procedure's folder.
+Where a procedure runs depends on how Tactus is started. `tactus run` uses the Docker sandbox unless you pass `--no-sandbox` or set `sandbox.enabled: false`; the IDE uses Docker when it is available and otherwise runs on the host; and an application that embeds Tactus through `TactusRuntime` never starts a container. In a container the filesystem is ephemeral: files created during execution are destroyed when the container exits, unless they're written to mounted volumes. The volume mounts later in this chapter apply when a procedure runs in the container.
 
-Whether or not a container is used, a procedure's `Policy` block and the operator's policy can govern file access: every read is a `file.read` action and every write a `file.write` action, decided before it happens (see [Policy](26-policy.qmd)).
+Whether or not a container is used, file access follows the same rules:
+
+- `File` and the `tactus.io` modules read and write only inside the **procedure's folder**, the folder that holds the `.tac` file.
+- A relative path is resolved against that folder, wherever you start the run from.
+- A path that leaves the folder, through `../`, an absolute path or a symbolic link, is refused. A path that is absolute but points inside the folder is fine.
+- Files that belong to the runtime are always refused: anything in a `.tactus` or `.tac` folder, the operator's policy file, the run's saved state and its policy history.
+- The operator, never the procedure, can allow other folders for `File`. See [Reading Files Somewhere Else](#reading-files-somewhere-else).
+
+Versions up to 0.55 let `File` accept any absolute path when no container was used. If you are upgrading, search your procedures for `File` calls that take an absolute path or that rely on the folder you started the run from, and read the [upgrade notes](https://github.com/AnthusAI/Tactus/blob/main/docs/UPGRADING.md).
+
+A procedure's `Policy` block and the operator's policy can narrow file access further: every read is a `file.read` action and every write a `file.write` action, decided before it happens (see [Policy](26-policy.qmd)).
 
 ### Basic File Operations
 
-The `File` module provides core file operations:
+The `File` primitive reads and writes raw text and answers two questions about a file:
 
 ```lua
--- Read a text file
-local content = File.read("/workspace/data.txt")
+local content = File.read("data.txt")
 
--- Write a text file
-File.write("/workspace/output.txt", "Hello, World!")
+File.write("output.txt", "Hello, World!")
 
--- Check if a file exists
-if File.exists("/workspace/config.json") then
-  -- file exists
-end
-
--- List files in a directory
-local files = File.list("/workspace")
-for _, file in ipairs(files) do
-  print(file)
+if File.exists("config.json") then
+  Log.info("config found", { bytes = File.size("config.json") })
 end
 ```
 
+`File` has exactly four functions: `read`, `write`, `exists` and `size`. To list a directory, use `tactus.io.fs` (below).
+
 **Path conventions:**
-- `/workspace` - The current directory (mounted by default)
-- Absolute paths required - relative paths not supported inside procedures
-- Use forward slashes (`/`) even on Windows
+
+- Relative paths are the normal way to write them, and they work the same with and without a container.
+- Use forward slashes (`/`) even on Windows.
+- File operations are not deterministic, so Tactus warns when one runs outside a checkpoint. In a durable procedure, wrap the call in `Step.checkpoint(function() ... end)`.
 
 ### JSON Operations
 
-The `Json` module handles JSON encoding and decoding:
+The `Json` primitive encodes and decodes JSON strings. Combine it with `File` to read and write JSON files:
 
 ```lua
--- Parse JSON string
 local data = Json.decode('{"name": "Alice", "age": 30}')
-print(data.name)  -- "Alice"
+Log.info("decoded", { name = data.name })
 
--- Encode Lua table to JSON
-local json_str = Json.encode({
+local json_text = Json.encode({
   name = "Bob",
   age = 25,
   active = true
 })
 
--- Read and parse JSON file
-local json_content = File.read("/workspace/data.json")
-local data = Json.decode(json_content)
+local stored = Json.decode(File.read("data.json"))
 
--- Write data as JSON file
-local output = Json.encode(results)
-File.write("/workspace/output.json", output)
+File.write("output.json", Json.encode(results))
 ```
 
 ### Filesystem Helpers
 
-The `tactus.io.fs` module provides additional filesystem utilities:
+The `tactus.io.fs` module lists and searches directories. Paths must be relative, and results are relative to the procedure's folder:
 
 ```lua
 local fs = require("tactus.io.fs")
 
--- Create directory
-fs.mkdir("/workspace/reports")
+local report_files = fs.list_dir("reports")
 
--- Remove file
-fs.remove("/workspace/temp.txt")
+local markdown_files = fs.glob("chapters/*.md")
 
--- Check if path is a directory
-if fs.isdir("/workspace/data") then
-  -- it's a directory
-end
+local nested_markdown_files = fs.glob("**/*.md", { recursive = true })
 
--- Get file size
-local size = fs.size("/workspace/large_file.dat")
+local report_directories = fs.list_dir("reports", { files_only = false, dirs_only = true })
 ```
+
+`list_dir` and `glob` both sort their results by default and take the options `files_only`, `dirs_only` and `sort`; `glob` adds `recursive`. The module has no functions for creating or deleting files or directories.
+
+### Reading Files Somewhere Else
+
+Whoever runs the procedure can allow more folders for `File`. The procedure itself cannot, and neither can a sidecar `.tac.yml` or a project `.tactus/config.yml` that ships with it.
+
+| Where | How |
+|-------|-----|
+| One run | `tactus run report.tac --no-sandbox --allow-files /data --allow-files ~/shared` |
+| Every run on this machine | In `~/.tactus/config.yml`, a list under `procedure_access.file_directories` |
+| A host you deploy | The environment variable `TACTUS_ALLOW_FILE_DIRECTORIES`, folders separated by `:` (`;` on Windows) |
+| Your own application | `TactusRuntime(..., allowed_file_directories=["/data"])` |
+
+With a folder allowed, `File` reaches files in it by absolute path, and a relative path still means the procedure's folder. The `tactus.io` modules always stay inside the procedure's folder. In the Docker sandbox these settings do not apply: procedure code sees only the container and its mounts.
+
+Environment variables work the same way. `os.getenv` returns `nil` for any variable the operator has not allowed, with `--allow-env <NAME>`, `procedure_access.environment_variables` or `TACTUS_ALLOW_ENVIRONMENT_VARIABLES`, except `TACTUS_MOCK_MODE`, which is always readable. Where you can, pass the value as a procedure input instead. See [Policy](26-policy.qmd) for the `env.read` action and [Trust, Threats, and When Not to Use Tactus](30-trust-and-threat-model.qmd) for the full table of what procedure code can reach.
 
 ## Volume Mounting and Filesystem Boundaries
 
@@ -96,20 +105,21 @@ Understanding how files get into and out of the container is crucial for working
 
 **Example - Reading project files:**
 ```lua
--- Procedure running in /Users/alice/my-project
--- Current directory automatically mounted to /workspace
+-- Procedure at /Users/alice/my-project/analyze.tac
+-- The project directory is mounted at /workspace in the container
 
--- Read a config file from the project
-local config = File.read("/workspace/config.json")
+local config = File.read("config.json")
 
--- Write results back to the project
-File.write("/workspace/results.csv", output_csv)
+File.write("results.csv", output_csv)
 ```
 
 **This is safe because:**
 - **Container isolation**: In the Docker sandbox, a procedure can only access the mounted project directory, not your entire filesystem
+- **The procedure's folder**: `File` and `tactus.io` stay inside the folder that holds the `.tac` file, so a procedure in a subfolder cannot reach its sibling folders by accident
 - **Git version control**: All changes are tracked and easily reviewed with `git diff`
 - **Project scope**: Only the current project is exposed, not home directory or system files
+
+Write file paths in procedure code as relative paths from the procedure's folder. They mean the same thing with and without a container, and they are the only form that `tactus.io` accepts for files outside `File`'s reach. The container paths in the mount examples below show where a mount lands inside the container. Test a new mount layout with a small procedure before relying on it.
 
 ### Path Resolution
 
@@ -140,12 +150,11 @@ sandbox:
 
 **From Lua:**
 ```lua
--- Access files from mounted volumes
-local external_data = File.read("/workspace/external/data.csv")
+local external_data = File.read("external/data.csv")
+
 local shared_config = File.read("/data/config.json")
 
--- Write to output directory
-File.write("/workspace/reports/summary.txt", summary)
+File.write("reports/summary.txt", summary)
 ```
 
 ### Read-Only vs Read-Write Mounts
@@ -269,94 +278,71 @@ sandbox:
 
 ## Data Format Operations
 
-### CSV/TSV Operations
+### CSV and TSV Operations
 
-The `Csv` module provides CSV and TSV parsing:
+The `tactus.io.csv` and `tactus.io.tsv` modules read and write lists of records. Each row is a table keyed by the column header, and the list is a 1-based Lua array:
 
 ```lua
--- Read CSV file
-local csv_data = Csv.read("/workspace/data.csv")
--- Returns: {headers = {"col1", "col2"}, rows = {{...}, {...}}}
+local csv = require("tactus.io.csv")
+local tsv = require("tactus.io.tsv")
 
--- Access data
-for _, row in ipairs(csv_data.rows) do
-  print(row.col1, row.col2)
+local people = csv.read("people.csv")
+for _, person in ipairs(people) do
+  Log.info("person", { name = person.name, score = person.score })
 end
+Log.info("first person", { name = people[1].name })
 
--- Write CSV file
-Csv.write("/workspace/output.csv", {
-  headers = {"name", "score"},
-  rows = {
-    {name = "Alice", score = 95},
-    {name = "Bob", score = 87}
-  }
+csv.write("scores.csv", {
+  { name = "Alice", score = 95 },
+  { name = "Bob", score = 87 }
 })
 
--- TSV (tab-separated) works the same way
-local tsv_data = Csv.read("/workspace/data.tsv", {delimiter = "\t"})
+csv.write("ordered.csv", people, { headers = { "score", "name" } })
+
+local readings = tsv.read("readings.tsv")
+tsv.write("readings-copy.tsv", readings)
 ```
+
+Writing an empty list is an error, because there are no headers to write. Paths are relative to the procedure's folder; an absolute path outside it is refused.
 
 ### JSON Files
 
-Already covered above - see "JSON Operations" section.
-
-### Parquet Files
-
-Use Python modules via MCP tools or host-side tools for Parquet:
-
-```yaml
-# procedure.tac.yml
-mcp_servers:
-  parquet:
-    command: "python"
-    args: ["-m", "tactus_parquet_tool"]
-```
+The `Json` primitive and `File` cover JSON strings and files, as described above. The `tactus.io.json` module also reads and writes a JSON file in one call:
 
 ```lua
--- Read Parquet file via tool
-local result = call_tool("parquet.read", {
-  path = "/workspace/data.parquet"
-})
+local json = require("tactus.io.json")
+
+json.write("settings.json", { retries = 3 })
+local settings = json.read("settings.json")
 ```
 
-### HDF5 Files
+### Parquet, HDF5 and Excel Files
 
-Use Python modules via MCP tools for HDF5:
-
-```yaml
-# procedure.tac.yml
-mcp_servers:
-  hdf5:
-    command: "python"
-    args: ["-m", "tactus_hdf5_tool"]
-```
+`tactus.io.parquet`, `tactus.io.hdf5` and `tactus.io.excel` work like the CSV module. Each needs an optional Python package that the base install does not include (`pyarrow`, `h5py` and `openpyxl`), and requiring the module without its package fails with a message that names the package to install.
 
 ```lua
--- Read HDF5 dataset via tool
-local result = call_tool("hdf5.read", {
-  path = "/workspace/data.h5",
-  dataset = "/data/measurements"
-})
+local parquet = require("tactus.io.parquet")
+local hdf5 = require("tactus.io.hdf5")
+local excel = require("tactus.io.excel")
+
+local measurements = parquet.read("data.parquet")
+parquet.write("copy.parquet", measurements)
+
+local numbers = hdf5.read("data.h5", "measurements")
+local dataset_names = hdf5.list("data.h5")
+
+local summary_rows = excel.read("report.xlsx", { sheet = "Summary" })
+local sheet_names = excel.sheets("report.xlsx")
 ```
 
-### Excel Files
-
-Use Python modules via MCP tools for Excel:
-
-```yaml
-# procedure.tac.yml
-mcp_servers:
-  excel:
-    command: "python"
-    args: ["-m", "tactus_excel_tool"]
-```
+For a durable procedure, wrap reads in `Step.checkpoint`, because file contents can change between runs:
 
 ```lua
--- Read Excel sheet via tool
-local result = call_tool("excel.read", {
-  path = "/workspace/report.xlsx",
-  sheet = "Summary"
-})
+local csv = require("tactus.io.csv")
+
+local people = Step.checkpoint(function()
+  return csv.read("people.csv")
+end)
 ```
 
 ## Security and Sandboxing
@@ -366,10 +352,10 @@ local result = call_tool("excel.read", {
 **Important**: Sidecar YAML files (`.tac.yml`) are **NOT sandboxed** like `.tac` procedure files.
 
 **Trust model:**
-- **`.tac` files**: Sandboxed Lua code - safe for user contributions, AI generation, public sharing
-- **`.yml` files**: Trusted configuration - can mount arbitrary paths, configure network, reference Docker images
+- **`.tac` files**: Lua code that runs in the Lua sandbox. The sandbox keeps honest code, including code a model wrote, inside the capabilities Tactus provides, but it is not a wall against code written to break out. Run a `.tac` file you do not trust in the Docker sandbox
+- **`.yml` files**: Trusted, operator-level configuration - can mount arbitrary paths, configure network, reference Docker images
 
-**Best practice**: If accepting user-contributed procedures, accept only `.tac` files. Review `.yml` configurations carefully before use.
+**Best practice**: If accepting user-contributed procedures, accept only `.tac` files, run them in the Docker sandbox, and review any `.yml` configuration before use. The settings that open `File` and `os.getenv` beyond their defaults are ignored in a sidecar file, but mounts and sandbox settings are not. See [Trust, Threats, and When Not to Use Tactus](30-trust-and-threat-model.qmd).
 
 ### When to Use Read-Only Mounts
 
@@ -390,23 +376,27 @@ sandbox:
 
 ### Path Traversal Prevention
 
-When a procedure runs in the container, Docker prevents path traversal:
+Outside a container, `File` and `tactus.io` refuse a path that leaves the procedure's folder, whether it uses `../`, an absolute path or a symbolic link, unless the operator allowed that folder for `File`:
 
 ```lua
--- This CANNOT escape the container to access host files outside mounts
-File.read("/../../../etc/passwd")  -- BLOCKED by container isolation
+local inside_folder = File.read("data.txt")
 
--- Only mounted paths are accessible
-File.read("/workspace/data.txt")   -- OK (if current dir mounted)
-File.read("/data/file.csv")        -- OK (if /data mounted in config)
-File.read("/etc/passwd")           -- BLOCKED (not mounted)
+local refused_parent = pcall(File.read, "../secrets.txt")
+
+local refused_absolute = pcall(File.read, "/etc/passwd")
 ```
+
+Both `pcall` calls return `false` and an error that names the setting the operator would use to allow the folder.
+
+When a procedure runs in the container, Docker adds a second boundary: the procedure sees only the container and the volumes mounted into it.
 
 **Container isolation guarantees:**
 - Procedures can only access explicitly mounted volumes
 - Cannot traverse outside mounted directories
 - Cannot access host filesystem beyond mounts
 - Cannot access other containers' filesystems
+
+The mounted workspace is read-write by default, so a container does not protect the files you mount into it. Keep them under version control, and mount inputs with `:ro`.
 
 ### Security Checklist
 
@@ -441,7 +431,7 @@ Generate a report from project data:
 Procedure {
   function()
     -- Read input data
-    local data_json = File.read("/workspace/sales_data.json")
+    local data_json = File.read("sales_data.json")
     local data = Json.decode(data_json)
 
     -- Process data
@@ -459,7 +449,7 @@ Procedure {
     )
 
     -- Write report to project directory
-    File.write("/workspace/sales_report.txt", report)
+    File.write("sales_report.txt", report)
 
     return {status = "success", total = total}
   end
@@ -486,8 +476,8 @@ sandbox:
 Procedure {
   function()
     -- Read files from multiple repos
-    local repo1_readme = File.read("/workspace/repo1/README.md")
-    local repo2_readme = File.read("/workspace/repo2/README.md")
+    local repo1_readme = File.read("repo1/README.md")
+    local repo2_readme = File.read("repo2/README.md")
 
     -- Analyze (simplified example)
     local analysis = {
@@ -497,7 +487,7 @@ Procedure {
 
     -- Write results
     local output_json = Json.encode(analysis)
-    File.write("/workspace/output/analysis.json", output_json)
+    File.write("output/analysis.json", output_json)
 
     return analysis
   end
@@ -527,14 +517,14 @@ Procedure {
     -- Process and anonymize
     local anonymized = anonymize_data(input)
 
-    -- Can write to /workspace/output (read-write)
-    File.write("/workspace/output/anonymized.csv", anonymized)
+    -- Can write to output (read-write)
+    File.write("output/anonymized.csv", anonymized)
 
     -- CANNOT modify source data
     -- File.write("/data/patient_records.csv", "hacked")  -- BLOCKED (read-only)
 
     -- CANNOT write to current directory
-    -- File.write("/workspace/malicious.txt", "data")  -- BLOCKED (not mounted)
+    -- File.write("malicious.txt", "data")  -- BLOCKED (not mounted)
 
     return {status = "success"}
   end
@@ -549,7 +539,9 @@ Procedure {
 - Additional volumes configured via `.tac.yml` sidecar files
 - Use `:ro` for inputs, `:rw` only where needed
 - Disable `mount_current_dir` for untrusted procedures or stricter security
-- Path traversal automatically prevented by container isolation
+- `File` and `tactus.io` stay inside the procedure's folder with or without a container, and the operator alone can allow more folders for `File`
+- `os.getenv` returns only the variables the operator allows
+- Path traversal is refused by the runtime and, in the container, by container isolation
 - Sidecar `.yml` files are trusted configuration, not sandboxed code
 
 **Best practices:**
