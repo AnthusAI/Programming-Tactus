@@ -8,3 +8,7 @@
 - Logging and debugging
 - Error patterns and recovery
 - Timeout handling
+
+## Decision Errors
+
+A failed `Decision` call raises an error in procedure code: no key, a request the provider rejects, a provider that cannot be reached after three tries, a policy denial, or empty evidence. Catch it with `pcall` when the procedure should carry on, for example by sending the item to a person. See [Decision Models](31-decisions.qmd#errors).

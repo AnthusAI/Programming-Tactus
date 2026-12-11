@@ -8,3 +8,7 @@
 - Checkpoint storage backends
 - Resuming from checkpoints
 - Checkpoint inspection with `tactus trace-*`
+
+## Decision Calls
+
+Each call to a `Decision` is one checkpoint, a `decision_ask` checkpoint. It holds the answers and the facts about the call, and never the evidence. When a run resumes, the call returns the saved answers and the provider is not asked again. See [Decision Models](31-decisions.qmd#durability).

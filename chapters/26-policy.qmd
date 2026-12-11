@@ -126,6 +126,7 @@ Every action has a Dogwood name in the `Tactus` namespace and belongs to a group
 | procedure code asks a person | `"human.approve"`, `"human.input"`, `"human.review"`, `"human.select"`, `"human.inputs"`, `"human.multiple"`, `"human.notify"`, `"human.escalate"`, `"human.upload"`, `"human.custom"` | `"Human"` | `message` |
 | procedure code calls a tool directly | the tool's own action | the tool's groups | the tool's arguments |
 | procedure code uses a `Model` | `"model.predict"` | `"Model"` | `name`, `type` |
+| procedure code asks a `Decision` | `Tactus::Action::"<decision name>"` | `"Decision"`, `"Model"` | `provider`, `model`, `question_count` |
 | procedure code reads a file | `"file.read"` | `"File"` | `path` |
 | procedure code writes a file | `"file.write"` | `"File"` | `path` |
 | procedure code searches the web | `"web.search"`, `"web.synthesize"`, `"web.research"` | `"Web"` | `provider`, `query` |
@@ -228,6 +229,20 @@ unless { context.input.model like "gpt-6-luna*" };
 ```
 
 When a model call completes, its `response` carries the token counts as `output.input_tokens` and `output.output_tokens`, so rules can look back at usage.
+
+### Decisions
+
+Each `Decision` block is an action named after it. Unlike other actions, its answers are recorded, so a rule can require that a decision passed before something else runs.
+
+```
+@id("send_only_after_a_passed_check")
+forbid (principal, action == Tactus::Action::"send_reply", resource)
+unless temporal {
+    formerly within 5m Tactus::Action::"reply_check"::response{ output.safe_to_send.verdict: "yes" }
+};
+```
+
+For each declared question the response records `verdict`, plus `probability` for a yes or no question, `choice` and `confidence` for a choice, and `score`, `level` and `confidence` for a score. The evidence is never recorded, and neither are questions added at call time. A rule on `Tactus::Action::"Decision"` covers every decision, and a rule on `Tactus::Action::"Model"` covers decisions as well as agent model calls. [Decision Models](31-decisions.qmd#policy) has the full example and the rules for writing a guard.
 
 ### Sub-Procedures
 
@@ -702,7 +717,7 @@ By default it replays the last file-storage run of that procedure. Use `--run <i
 
 ## What Gets Recorded
 
-Every decision is logged as a policy decision event with the action, the agent and the combined verdict, plus one entry per layer with that layer's own verdict and deciding rules by `@id`. The outcome of every allowed action (`response` or `error`) is recorded too, which is what temporal rules read. These events appear in the run log and in the IDE next to the action they belong to. The saved policy history also records each tool call's `input`, so it can be replayed against a changed policy, but what a person typed into `Human.input` is not recorded. On a hosted runtime an allowed call is not logged, only a denial is (`[POLICY] deny ...` in CloudWatch); the allows are in the saved history, such as the `policy` item of a session's DynamoDB table.
+Every decision is logged as a policy decision event with the action, the agent and the combined verdict, plus one entry per layer with that layer's own verdict and deciding rules by `@id`. The outcome of every allowed action (`response` or `error`) is recorded too, which is what temporal rules read. These events appear in the run log and in the IDE next to the action they belong to. The saved policy history also records each tool call's `input`, so it can be replayed against a changed policy, but what a person typed into `Human.input` is not recorded. A `Decision` records its answers and never its evidence (see [Decision Models](31-decisions.qmd#policy)). On a hosted runtime an allowed call is not logged, only a denial is (`[POLICY] deny ...` in CloudWatch); the allows are in the saved history, such as the `policy` item of a session's DynamoDB table.
 
 ## Policy in the Docker Sandbox
 
@@ -798,7 +813,7 @@ When Lua code allocates past the memory limit, the procedure fails with `LuaSand
 
 - A policy is Dogwood text in a `Policy([[...]])` block. Everything not permitted is denied, and a `forbid` beats a `permit`
 - Policy is enforced inside the Tactus runtime, with or without Docker
-- Every agent tool, MCP tool and model call, every sub-procedure call, every `Human` interaction and the file, web, model and host actions of procedure code are decided before they happen
+- Every agent tool, MCP tool and model call, every sub-procedure call, every `Human` interaction, every `Decision` and the file, web, model and host actions of procedure code are decided before they happen
 - Rules can look back over the run with temporal conditions, and the history survives a pause and resume
 - The operator adds a second policy from a file the procedure cannot see, and an action runs only when both layers allow it
 - `tactus policy validate|schema|explain|replay|export` and the policy test steps check a policy without a model

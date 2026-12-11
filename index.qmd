@@ -23,7 +23,7 @@ This book is for developers who:
 - **Part VI: Testing and Evaluation** provides complete reference for BDD and evaluations
 - **Part VII: Production** covers configuration, cost optimization, deployment, the runtime hosts (local, plain and durable Lambda, and AgentCore), reactive agents built from short runs, and the optional reactive procedures that stay running
 - **Part VIII: Policy and Safety** covers Dogwood policy, the operator's policy layer, the Lua sandbox beneath them, and the trust model, threat model and guidance on when Tactus is not the right tool
-- **Part IX: Advanced Topics** explores context engineering, the model primitive, and self-evolution patterns
+- **Part IX: Advanced Topics** explores context engineering, the model primitive, decision models, and self-evolution patterns
 
 ## Using This Book
 

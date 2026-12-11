@@ -21,6 +21,8 @@ In many production workflows, Models and Agents work together:
 1) Use a Model to make a fast decision (or score).
 2) Use an Agent only for hard cases (low confidence, missing information, ambiguous inputs).
 
+A `Model` runs a model you trained and registered yourself. When the fast decision is a yes or no, a category or a rating from a hosted decision model, with calibrated numbers, declared thresholds and answers that policy can require, use a `Decision` instead: see [Decision Models](31-decisions.qmd).
+
 If you have not read the Agent chapters yet, see:
 
 - [Agent configuration](04-agent-configuration.qmd)
