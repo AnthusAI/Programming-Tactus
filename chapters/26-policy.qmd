@@ -130,6 +130,7 @@ Every action has a Dogwood name in the `Tactus` namespace and belongs to a group
 | procedure code writes a file | `"file.write"` | `"File"` | `path` |
 | procedure code searches the web | `"web.search"`, `"web.synthesize"`, `"web.research"` | `"Web"` | `provider`, `query` |
 | procedure code calls a host function | `"host.call"` | `"Host"` | `name` |
+| procedure code reads an environment variable with `os.getenv` | `"env.read"` | `"Environment"` | `name` |
 
 A tool declared with `use = "cli.<program>"` runs a program, and one declared with `use = "plugin.<module>.<function>"` imports and runs a Python function. Each is a tool action like any other, and also belongs to the group `"Command"` or `"PythonFunction"`.
 
@@ -280,7 +281,17 @@ forbid (principal, action == Tactus::Action::"file.write", resource)
 when { context.tactus.agent != "" };
 ```
 
-File paths are the paths as the procedure wrote them, relative to the procedure's folder. Reads cover `File.read`, `File.exists`, `File.size` and the `tactus.io` readers and directory listings; writes cover `File.write` and the `tactus.io` writers.
+A rule never sees the path as the procedure spelled it. Tactus resolves the path first, following `..` and symbolic links. A file inside the procedure's folder reaches the policy as its path relative to that folder, with forward slashes, such as `reports/summary.txt`; any other file reaches the policy as its resolved absolute path. So `reports/../notes.txt`, `./notes.txt` and an absolute path to the same file are all `notes.txt` to a rule. Reads cover `File.read`, `File.exists`, `File.size` and the `tactus.io` readers and directory listings; writes cover `File.write` and the `tactus.io` writers.
+
+Policy sits on top of the runtime's own limits. `File` and `tactus.io` already refuse paths outside the procedure's folder, and `File` reaches another folder only when the operator allows it (see [Reading Files Somewhere Else](23-file-io.qmd#reading-files-somewhere-else)). A rule can narrow access further, but it cannot widen what the operator has not allowed.
+
+An environment variable must be allowed by the operator's `--allow-env` setting and by every policy layer. A rule that permits only one variable looks like this:
+
+```
+@id("only_the_region_variable")
+forbid (principal, action == Tactus::Action::"env.read", resource)
+unless { context.input.name == "SERVICE_REGION" };
+```
 
 #### Programs and Python Functions Need the Operator's Permit
 
@@ -728,6 +739,8 @@ A procedure with no `Policy` block, run with no operator policy, behaves exactly
 
 Policy decides among the actions procedure code can take. The Lua sandbox decides which actions exist at all: it limits procedure code to the primitives, standard library modules, host-registered modules and declared tools Tactus hands it.
 
+**What remains is bounded.** `File` and `tactus.io` read and write only inside the procedure's folder, `File` reaches other folders only when the operator allows them, and `os.getenv` returns only variables the operator allows (`TACTUS_MOCK_MODE` is always readable). Procedure code is also refused the runtime's own files: anything in a `.tactus` or `.tac` folder, the operator's policy file, saved state and policy history. The operator opens file folders and variables with `--allow-files` and `--allow-env`, matching configuration, host environment variables or `TactusRuntime` arguments; a procedure and the configuration that ships with it cannot. This stops mistakes and a procedure helping itself to your files and keys. It is not containment of code built to attack the runtime. See [Trust, Threats, and When Not to Use Tactus](30-trust-and-threat-model.qmd).
+
 **Removed from the procedure's environment:** lupa's `python` bridge (the `python` global and everything on it), `io`, the real `os`, `load`, `loadfile`, `dofile`, `string.dump`, `package.loadlib`, C modules, every `debug` function except `getinfo`, and precompiled bytecode. `require()` reads `.tac` sources under the procedure's directory, the Tactus standard library and host-registered modules, and refuses a module whose real path lies elsewhere. A procedure that used the `python` global must now go through a declared tool or a host-registered module.
 
 **Python objects look like plain data.** Every read or write procedure code makes on a Python object passes through one check:
@@ -796,4 +809,4 @@ When Lua code allocates past the memory limit, the procedure fails with `LuaSand
 - Give every rule an `@id` and a `@description`
 - Prefer `response` events over `request` events for limits, so refused attempts do not use up the allowance
 - Run `tactus policy replay` on a recorded run before deploying a changed policy
-- Treat policy as the guardrail on a procedure's choices, and run untrusted procedures in the Docker sandbox
+- Treat policy as the guardrail on a procedure's choices, and run untrusted procedures in the Docker sandbox (see [Trust, Threats, and When Not to Use Tactus](30-trust-and-threat-model.qmd))

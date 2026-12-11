@@ -58,6 +58,7 @@ book:
     - part: "Part VIII: Policy and Safety"
       chapters:
         - chapters/26-policy.qmd
+        - chapters/30-trust-and-threat-model.qmd
     - part: "Part IX: Advanced Topics"
       chapters:
         - chapters/21-context-engineering.qmd

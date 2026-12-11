@@ -20,4 +20,6 @@ Procedure code runs in a sandbox that hands it only what Tactus provides. These 
 
 Values that come back from Python arrive as plain Lua tables, and lists become **1-based** arrays like every other Lua array, so `items[1]` is the first item. Attributes of Python objects are readable only when the object's class lists them, and nothing can be assigned to a Python object.
 
+What stays available is bounded too: `File` and the `tactus.io` modules work only inside the procedure's folder, and `os.getenv` returns only the environment variables the operator allows. The Lua sandbox keeps honest code, including code a model wrote, inside what Tactus provides; it is not containment for hostile code, which belongs in the Docker sandbox (see [Trust, Threats, and When Not to Use Tactus](30-trust-and-threat-model.qmd)).
+
 See [Policy](26-policy.qmd) for the full list, the resource limits, and how policy decides which of the remaining actions a procedure may take.

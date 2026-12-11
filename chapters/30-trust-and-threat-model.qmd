@@ -1,0 +1,196 @@
+# Trust, Threats, and When Not to Use Tactus
+
+Tactus has been used in production for over a year. This chapter says who Tactus trusts and who it does not, which layer stands between each of them and your machine, what can still go wrong, and when a different tool is the better choice. It is a summary. The authoritative, versioned pages live in the Tactus repository and are linked at the end of each section:
+
+- [Trust model](https://github.com/AnthusAI/Tactus/blob/main/docs/TRUST_MODEL.md)
+- [Threat model and risk register](https://github.com/AnthusAI/Tactus/blob/main/docs/THREAT_MODEL.md)
+- [When Tactus is the right tool, and when it is not](https://github.com/AnthusAI/Tactus/blob/main/docs/WHEN_TO_USE_TACTUS.md)
+
+This chapter is written against Tactus 0.56.0. Where the pages above and this chapter disagree, the pages above are right.
+
+## The Trust Model
+
+The short version:
+
+- **The agent is not trusted.** A model can be wrong, and it can be talked into things by the text it reads. Tactus is built to constrain it.
+- **The procedure file is trusted like any other program you run, unless you put it in the container.** The Lua sandbox keeps honest code inside the capabilities Tactus provides. It is not a wall against code written to break out.
+- **The operator has the last word.** Whoever runs the procedure decides the configuration, the operator policy and whether a container is used. A procedure cannot override them.
+
+If you remember one rule: **run a procedure you do not trust in the Docker sandbox, and never with `--no-sandbox`.**
+
+### Who Is Involved
+
+| Party | Who they are | Trusted? | What constrains them |
+|-------|--------------|----------|----------------------|
+| **Operator** | The person or service that starts the run | Yes. The operator is the authority | Nothing in Tactus. The operator sets configuration, the `--policy` file and the sandbox |
+| **Author** | Whoever wrote the `.tac` file: often the operator, sometimes a colleague, a download or a model | Like any code you choose to run | The Lua sandbox, policy, and the container if the operator uses one |
+| **Agent** | The model taking turns inside a procedure | No | The tools the procedure gives it, policy, human approvals, iteration limits |
+| **Content** | Web pages, documents, tool results and messages the agent reads | No. Treat it as hostile input to the agent | It acts only through the agent, so whatever constrains the agent constrains it |
+| **Tools and MCP servers** | The functions, programs and servers a procedure calls | As much as you trust their code and vendor | Policy decides whether a call happens. Nothing inspects what an allowed tool does inside |
+| **People answering** | Whoever approves, rejects or types an answer to a `Human` request | Yes, for the question asked | The channel that delivers the request. Tactus does not authenticate the person; the channel does |
+| **Configuration files** | `.tactus/config.yml`, a sidecar `.tac.yml`, environment variables | Yes. They are operator-level | Nothing. A sidecar can mount host folders and change sandbox settings, so treat a `.tac.yml` you did not write as untrusted code |
+| **Model provider** | The service that runs the model | With everything you send it | Your provider agreement. Prompts, tool results and file contents the agent sees leave your machine |
+
+### Two Questions
+
+Most confusion about safety comes from mixing up two questions.
+
+**"What can the agent do?"** Only what the procedure lets it do: call the tools it was given, with policy checking every call. This holds in every run, with or without Docker.
+
+**"What can the procedure's own code do?"** That depends on how the procedure is run. Procedure code is the Lua in the `.tac` file. In 0.56.0 it behaves like this:
+
+| Capability | Without Docker (`--no-sandbox`, embedding, IDE fallback) | In the Docker sandbox |
+|------------|-----------------------------------------------------------|-----------------------|
+| Lua `io`, the real `os`, `load`, `dofile`, the Python bridge | Removed | Removed |
+| Read and write files under the procedure's folder with `File` and `tactus.io` | Yes | Yes, in the mounted workspace |
+| Read and write files outside the procedure's folder with `File` | Only in folders the operator allows with `--allow-files` | Only inside the container and its mounts |
+| Read or write the runtime's own files (`.tactus` and `.tac` folders, the operator's policy file, saved state, policy history) | Refused | Refused |
+| `../` paths that leave the procedure's folder, and absolute paths through `tactus.io` | Refused | Refused |
+| Read environment variables with `os.getenv` | Only variables the operator allows with `--allow-env`; others read as `nil` | Only allowed variables of the container's environment, which holds no provider keys |
+| Network requests through standard library modules such as `tactus.web` | Yes, from the host | Yes, from the container unless `sandbox.network: none` |
+| Run a host program (`cli.`) or a Python function (`plugin.`) as a tool | Yes, with the operator's rights | Inside the container |
+| Call model providers | Yes, with keys from the host environment | Through the host-side broker; the container never holds the keys |
+| Use unlimited memory and time | Yes, unless `lua_sandbox` limits are set | Bounded by the container's memory, CPU and timeout |
+
+Files and environment variables are closed by default and opened by the operator, never by the procedure. See [Reading Files Somewhere Else](23-file-io.qmd#reading-files-somewhere-else) for the settings. They are read only from places the procedure's author does not control, so a sidecar `.tac.yml` or a project `.tactus/config.yml` that names them is ignored. These defaults stop mistakes and stop a procedure from helping itself to your files and keys. They are enforced in the same process as the procedure, so they are not containment of code built to attack the runtime: a `cli.` or `plugin.` tool, for example, runs with your full rights.
+
+Versions up to 0.55 allowed both file and environment access by default. If you are upgrading, read the [upgrade notes](https://github.com/AnthusAI/Tactus/blob/main/docs/UPGRADING.md).
+
+### What Each Layer Promises
+
+| Layer | Promises | Does not promise |
+|-------|----------|------------------|
+| **Lua sandbox** (every run) | Procedure code reaches the host only through Tactus primitives, standard library modules, host-registered modules and declared tools | Containment of hostile code. It runs in the same process as the runtime, and the capabilities it allows are powerful |
+| **Policy** (every run that has one) | Every tool call, model call, sub-procedure, human step, file access, environment read, web search and host function is decided before it happens, and both the author's and the operator's layers must allow it. The procedure cannot see or change the operator's layer | Anything about what an allowed tool does inside. Protection from hostile procedure code without a container |
+| **Human approval** | The run stops until a person answers | That the person read the request carefully, or is who you think. The channel decides that |
+| **Docker sandbox and broker** | A throwaway container with only the workspace mounted, provider keys kept on the host, policy decided on the host | Network isolation by default (the default network is `bridge`), a hardened container, or protection of the files in the mounted workspace |
+| **Sealed network** (`sandbox.network: none`) | The container cannot reach the internet directly | Anything about what the host-side broker is asked to do on its behalf |
+| **Per-invocation hosts** (Lambda, AgentCore) | Each invocation starts clean, with the IAM permissions you gave it | Separation of tenants who share storage. You must scope storage per user or session yourself |
+
+### Choosing How Much to Trust a Procedure
+
+| The procedure is... | Run it like this |
+|---------------------|------------------|
+| Yours, or reviewed by you like any code | Any way you like. `--no-sandbox` is reasonable, because it has your rights either way, as a Python script would |
+| Written or edited by a model, and reviewed | Without Docker is acceptable. Add a `Policy` block or an operator policy for the actions that matter |
+| Written by a model and **not** reviewed | Docker sandbox, with an operator policy |
+| From someone you do not know | Docker sandbox, `sandbox.network: none`, an operator policy, and no sidecar `.tac.yml` from the same source. Assume it is hostile |
+| Run for many users | A per-invocation host with storage scoped per user, plus an operator policy. The runtime does not separate tenants for you |
+
+### Choosing How Much to Trust an Agent
+
+The agent is never trusted, so the question is how much damage a wrong or manipulated agent could do with what you gave it.
+
+- **Give it the fewest tools that do the job**, and change the set as the procedure moves on. A tool the agent does not have cannot be misused.
+- **Put irreversible steps in procedure code behind `Human.approve`**, not in a tool the agent can call freely.
+- **Write policy for limits that must hold no matter what the agent says**: amounts, counts, order, and required approvals. The operator's policy is the place for limits the author should not be able to relax.
+- **Assume the content it reads is trying to redirect it.** Policy and tool selection still hold when the agent is fooled; the system prompt does not.
+- **Remember what leaves the machine.** Everything in the agent's context goes to the model provider.
+
+A policy can also narrow procedure-code access further. This rule in the operator's policy file makes a folder read-only, for procedure code and agents alike:
+
+```
+@id("inputs_are_read_only")
+forbid (principal, action == Tactus::Action::"file.write", resource)
+when { context.input.path like "inputs/*" };
+```
+
+See [Policy](26-policy.qmd) for how to write and test rules.
+
+## The Threat Model
+
+The threat model asks what we are protecting, who might attack or simply fail, and what stops each case today. This is a high-level summary; the full register, with likelihood, impact, planned fixes and tracking issues, is in the [threat model](https://github.com/AnthusAI/Tactus/blob/main/docs/THREAT_MODEL.md) and is reviewed at every minor release.
+
+### What Is Protected
+
+| Asset | Why it matters |
+|-------|----------------|
+| The operator's machine and account | Without a container, a procedure runs with the operator's rights |
+| Secrets: provider keys, tool credentials, tokens | Theft costs money and opens other systems |
+| The systems tools can change: payments, email, tickets, databases, deploys | An agent exists to act, so a wrong action is the main harm |
+| Data in the run: inputs, documents, tool results, history, checkpoints | It may be personal or confidential, and it is stored and sent to a model provider |
+| The integrity of decisions: policy verdicts, approvals, recorded history | If these can be forged or skipped, every other control is weakened |
+| Other tenants' history, state and files | Leaks between users are the classic failure of shared agent systems |
+| Money and availability | Runaway loops are common and expensive |
+
+### Who Might Attack, or Fail
+
+A mistaken agent, a manipulated agent (steered by text it read, called prompt injection), a mistaken author (a person or a model with a bug), a hostile author, a hostile tool or MCP server, someone else on the same machine or network, another tenant of the same deployment, and a compromised dependency.
+
+### Threat Areas
+
+Each area is graded by whether a default control stops it, a control exists but has a stated gap or must be switched on, or nothing in Tactus stops it today.
+
+| Area | Examples | State today |
+|------|----------|-------------|
+| **The agent does something it should not** | A tool it should never have had; the right tool with harmful arguments; a harmful order or count of calls; prompt injection; data leaked through a tool that sends things out; a loop that burns money | Tool selection, policy over arguments and history, approvals and iteration limits hold even when the agent is fooled, but they work only when someone writes the rule. Nothing detects injection, so assume it succeeds and limit what it can reach. There is no spending cap in dollars or tokens per run yet |
+| **Procedure code does something it should not** | Mistaken code reading files or secrets; hostile code escaping the Lua sandbox; code rewriting its own policy; exhausting memory or CPU; running host programs; a sidecar file that weakens the sandbox | File and environment access are closed by default against mistakes. The Lua sandbox is not a containment boundary, so use the container for code you do not trust. Without a policy, `cli.` and `plugin.` tools run freely, and a sidecar file from an untrusted source is trusted configuration |
+| **Tools and servers misbehave** | A tool that does more than its name says; an MCP server that returns instructions aimed at the agent; secrets in tool results; a compromised dependency | Nothing inspects what an allowed tool does inside, and nothing filters tool results. Review tools as you review code. The base install is large, so dependency risk is real |
+| **The container and its broker** | Keys reaching the container; data leaving over the network; damage to the mounted workspace; container escape; local services reached by the wrong client | The container holds no provider keys, but the default network is open and the container is not hardened. Seal the network with `sandbox.network: none` and keep the workspace under version control |
+| **Data at rest and in transit** | Checkpoints and history on disk; prompts in debug logs; data sent to a provider you did not intend; one tenant reading another's run; resuming a run on stale state | Storage is plain JSON with the operator's file permissions. Nothing enforces tenant scoping, so the embedding application must do it. Resumed runs do not yet check that inputs and source are unchanged |
+| **People and process** | Someone other than the intended approver answering; a person approving without understanding; documentation that promises more than the runtime enforces | The channel decides who can answer, and Tactus records no identity for the answer. The quality of an approval request depends on its author |
+
+The two risks that matter most for how you deploy:
+
+1. **Procedure code without a container is trusted code.** The defaults are made to stop mistakes and procedures written by a model, not code built to attack the runtime.
+2. **Prompt injection has no complete fix.** The answer is structural: give the agent few tools, put hard limits in policy, and put irreversible steps behind a person.
+
+### Reporting a Problem
+
+Until a `SECURITY.md` is published, do not open a public issue for a vulnerability. Write to info@anthus.ai with "Tactus security" in the subject.
+
+## When Tactus Is the Right Tool
+
+Tactus is a language and runtime for agent programs that must run unattended and be trusted to: procedures that mix ordinary code with agent turns, pause for people, survive restarts, and stay inside rules you can read.
+
+Use Tactus when:
+
+- **An agent takes real actions and a wrong one costs something.** Refunds, emails, tickets, deploys, changes to records. Tool control, policy and approvals are the reason Tactus exists.
+- **A person must approve or answer partway through**, and may take hours or days. The run suspends at `Human.approve` and resumes at the same line.
+- **The workflow is long or must survive failure.** Each agent turn, tool call and human answer is checkpointed, so a crash or a deploy does not repeat finished work.
+- **Someone other than the author sets the limits.** An operator policy file constrains every procedure without editing it, and an agent cannot see or change it.
+- **You want the whole agent in one reviewable file**: tools, agents, orchestration, policy and tests together, small enough for a person or a model to read.
+- **You need to test behavior, not just code.** Specifications run against mocks in CI and against real models to measure how often the procedure does the right thing.
+- **Models write or edit your orchestration.** A small language with a restricted VM is a safer target for generated code than a Python codebase.
+
+## When Tactus Might Not Be the Right Tool
+
+| Your situation | Why Tactus is a poor fit | Better fit |
+|----------------|--------------------------|------------|
+| One model call, or a prompt chain with no tools and no state | Nothing to checkpoint, constrain or approve | The provider's SDK, or DSPy for prompt optimization |
+| A chat assistant where a person watches every turn | The person is the guardrail, so durability and policy add little | An agent SDK or a chat framework |
+| Low-latency request paths (tens of milliseconds, high request rates) | The runtime starts in about a second and checkpoints each step. It is built for work that takes seconds to days | Direct model calls behind your own service |
+| Durable workflows with no model in them | Durability is designed around agent turns and human pauses | A general workflow engine such as Temporal or AWS Step Functions |
+| Your team will not adopt a second language | Procedures are written in Lua, and Python libraries are reached through tools, not imports | A Python-native framework such as LangGraph |
+| You need durable hosting outside AWS today, with no work on your side | The built-in storage backends are memory and file, and the packaged durable hosts are AWS Lambda and Amazon Bedrock AgentCore | A framework with a managed platform on your cloud, or plan to write a storage adapter |
+| You must run code from strangers, for many tenants, out of the box | The Lua VM is not a containment boundary, the container is not sealed by default, and tenant separation is the embedding application's job | A platform built on per-tenant micro-VMs, with Tactus inside each if you want it |
+| Non-developers build the automations by drawing them | Tactus is code. The IDE helps developers; it is not a visual builder | A visual automation tool |
+| Free-form multi-agent collaboration is the goal | Tactus favors explicit control flow: your code decides who acts next | A role-based multi-agent framework |
+| A small install matters (edge devices, tight container limits) | The base install is about 100 packages and over 300 MB | A thin SDK |
+
+### Costs to Know Before You Commit
+
+- **Lua.** Most developers can read it in an afternoon, but your team's Python tooling, linters and habits do not carry over.
+- **Replay rules.** After a restart, code between checkpoints runs again. It must be deterministic, and side effects belong in tools or `Step.checkpoint`. Every durable-execution system asks for the same discipline.
+- **Durability is something you turn on.** `tactus run` keeps checkpoints in memory unless you pass `--storage file`.
+- **Safety depends on how you run it.** Without the Docker sandbox, a procedure can read the files and environment you allow it. Policy constrains agents everywhere; containing hostile code needs the container.
+- **Docker by default.** `tactus run` wants Docker unless you pass `--no-sandbox`.
+- **Open risks exist and are listed** in the threat model's risk register.
+
+### Still Unsure?
+
+Ask three questions:
+
+1. **Does the agent change anything outside the conversation?** If not, you probably do not need Tactus.
+2. **Would a wrong action, or a lost run, be an incident?** If so, you need what Tactus provides, here or elsewhere.
+3. **Can your team accept a second, small language to get it?** If so, start with the policy hello world in [Policy](26-policy.qmd#hello-world). If not, a Python-native framework with your own guardrails is the honest answer.
+
+## Summary
+
+**Key takeaways:**
+
+- The agent and the content it reads are never trusted. The operator is. A procedure file is trusted like any program you run, unless it runs in the container
+- Policy and tool selection constrain the agent in every run. The container is the only containment for hostile procedure code
+- Without a container, `File` stays in the procedure's folder and `os.getenv` returns only variables the operator allowed, which stops mistakes but not code built to attack the runtime
+- Prompt injection has no complete fix: limit what the agent can reach, put hard limits in policy and put irreversible steps behind a person
+- Tactus fits unattended agents that take real actions under rules, and fits poorly where a single call, a watched chat, a latency-critical path or a strangers-and-tenants platform is the real need
