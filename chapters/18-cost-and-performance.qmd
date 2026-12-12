@@ -8,3 +8,7 @@
 - Caching strategies
 - Model selection tradeoffs
 - Cost tracking and reporting
+
+## Decision Model Usage
+
+A `Decision` reports each call's usage through `last_call()`: `usage.input_tokens`, `usage.output_tokens`, `usage.cached_input_tokens`, `duration_ms` and `request_count`. It reports tokens and does not compute a price. A decision asks every question about one piece of evidence in a single request, and its saved answers are replayed on resume without asking or charging again. See [Decision Models](31-decisions.qmd#facts-about-the-last-call).

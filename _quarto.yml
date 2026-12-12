@@ -63,6 +63,7 @@ book:
       chapters:
         - chapters/21-context-engineering.qmd
         - chapters/22-model-primitive.qmd
+        - chapters/31-decisions.qmd
         - chapters/23-file-io.qmd
         - chapters/24-script-mode.qmd
         - chapters/25-self-evolution.qmd

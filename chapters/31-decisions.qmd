@@ -1,0 +1,602 @@
+# Decision Models
+
+A **decision model** answers closed questions about evidence. You give it some evidence (a message, a record, a conversation) and a set of questions, and it returns one calibrated answer per question: a probability for a yes or no question, one of your options for a choice, a level on your scale for a score. It does not write text.
+
+In Tactus, a `Decision` block declares the questions once. Calling it sends the evidence and every question in one request and returns one answer per question. Because the answers are numbers with declared thresholds, procedure code can branch on them, specifications can test those branches without a provider, and policy can require that a decision passed before another action runs.
+
+This chapter covers the whole feature: the block and its question types, answers and verdicts, evidence, questions added at run time, the two providers, configuration, mocks, policy, durability, the Docker sandbox, errors, and the patterns worth copying.
+
+## When to Use a Decision
+
+| You need | Use |
+| --- | --- |
+| A yes or no, a category or a rating, with a number you can put a threshold on | `Decision` |
+| Many checks on the same evidence in one request | `Decision` |
+| A check whose answer gates an action in policy | `Decision` |
+| Written text, a plan, tool calls, or a multi-step conversation | `Agent` |
+| A category from a general model when you have no decision model key | `Classify` |
+| Inference from a model you trained and registered yourself | `Model` (see [Model Primitive](22-model-primitive.qmd)) |
+
+A decision model's numbers are calibrated: among the answers it gives with probability 0.9, about nine in ten are right. An agent asked "how sure are you?" gives no such guarantee. That is the reason to put a decision in front of anything that matters, and the reason thresholds are worth declaring.
+
+A decision is not the right tool when the answer needs explaining, when the options are not known in advance, or when the evidence is too large for one request.
+
+## A First Decision
+
+This procedure triages a support message with three questions in one request. It is the whole file, `examples/74-decision-triage.tac`:
+
+```lua {file="code/chapter-31/74-decision-triage.tac" show-path="true"}
+```
+
+Reading it from the top:
+
+- **`triage = Decision { ... }`** declares the decision and its three questions. The name on the left is the name mocks, specifications and policy rules use.
+- **`Mocks`** gives the answers used by `tactus test --mock`, by question name.
+- **`triage(input.message)`** is the call. The evidence is the first value, and the result has one entry per question.
+- **`answers.wants_refund.verdict`** exists because that question declares thresholds. The other two questions declare none, so the procedure reads `choice` and `level` directly.
+- **`triage.last_call()`** returns facts about the call, including the model version that answered.
+
+It runs without a key:
+
+```bash
+tactus test examples/74-decision-triage.tac --mock
+```
+
+The same block runs on OpenAI's Decisions API by changing two lines, `provider = "openai"` and `model = "gpt-6-luna"`. Nothing else in the procedure changes.
+
+## The Decision Block
+
+```lua
+triage = Decision {
+    provider = "typesafe",
+    model = "jev-1.14.0",
+    questions = { ... },
+    provider_options = { ... },
+    timeout_seconds = 30,
+}
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `provider` | unless a default is configured | `"typesafe"` or `"openai"` |
+| `model` | unless a default is configured | The provider's model name, such as `jev-1.14.0` or `gpt-6-luna` |
+| `questions` | yes | One or more named questions |
+| `provider_options` | no | Settings passed through to the provider (see [Providers](#providers)) |
+| `timeout_seconds` | no | 30 by default |
+
+The name on the left is the decision's name. `Decision "triage" { ... }` declares the same thing with the name as a string; fetch it where it is used with `local triage = Decision("triage")`.
+
+`provider` and `model` can be left out of the block when the configuration sets defaults (see [Configuration](#configuration)).
+
+`tactus validate` checks the block and its questions before anything runs: a misspelled field, an unknown provider or question builder, a threshold outside 0 to 1, levels that are not an ordered list. It does not check mocks, specification steps or policy rules. `tactus test --mock` checks the mocks and steps, and `tactus policy validate` checks the rules against the decision's recorded fields.
+
+## Questions
+
+Every question is built with `question.<type> { "instruction", ... }`. The first value is the instruction: a statement or question the model judges against the evidence. Instructions can use `{input.name}` and `{state.name}`, filled in when the decision is called.
+
+There are three question types. They differ in what the answer is and in which threshold they take.
+
+| Builder | Answer | Options | Limits |
+| --- | --- | --- | --- |
+| `question.yes_no` | The probability that the statement is true | `yes`, `no`, `yes_above`, `no_below` | Thresholds between 0 and 1 |
+| `question.choice` | Exactly one of your options | `options`, `unsure_below` | 2 to 255 options |
+| `question.score` | A position on your ordered scale | `levels`, `unsure_below` | 2 to 10 levels |
+
+### `question.yes_no`
+
+```lua
+is_complaint = question.yes_no {
+    "The customer is complaining.",
+    yes = "They express dissatisfaction with the product or service",
+    no = "They only ask a neutral question",
+    yes_above = 0.8,
+    no_below = 0.2,
+}
+```
+
+All four options are optional. `yes` and `no` describe what each answer means when the instruction alone leaves room for doubt. `yes_above` and `no_below` are the thresholds that produce a verdict.
+
+### `question.choice`
+
+```lua
+queue = question.choice {
+    "Which queue should handle this message?",
+    options = {
+        billing = "Charges, refunds and invoices",
+        technical = "The product is not working",
+        sales = true,
+    },
+    unsure_below = 0.6,
+}
+```
+
+`options` is a table of names to descriptions, or a plain list of names such as `options = { "billing", "technical", "sales" }`. In the table form, `true` gives a name with no description. A choice needs at least 2 options and takes at most 255. The model picks exactly one. `unsure_below` is optional.
+
+### `question.score`
+
+```lua
+urgency = question.score {
+    "How urgent is this message?",
+    levels = { "low", "medium", { high = "Threatens to leave or names a deadline" } },
+    unsure_below = 0.5,
+}
+```
+
+`levels` is an ordered list from lowest to highest, with 2 to 10 entries. Each entry is a name, or one name with its description. The list must be ordered because a score is a position on the scale: the first level is 0. `unsure_below` is optional.
+
+### `question.box`
+
+`question.box` locates something in an image. Images in evidence are not available yet, so a `question.box` fails when the procedure loads, with a message that says so.
+
+## Answers
+
+A call returns a table with one entry per question, under the question's name.
+
+| Question | Fields |
+| --- | --- |
+| `yes_no` | `probability` (0 to 1) |
+| `choice` | `choice` (an option name), `confidence` (0 to 1), `probabilities` (option name to probability) |
+| `score` | `score` (a number from 0 to the last level's position), `level` (the name of the nearest level), `confidence`, `probabilities` (level name to probability) |
+
+Every answer also has `type`, `refused`, and `verdict` when the question declares a threshold.
+
+For the triage decision above, a refund request that threatens to cancel comes back like this:
+
+| Expression | Value |
+| --- | --- |
+| `answers.wants_refund.probability` | `0.98` |
+| `answers.wants_refund.verdict` | `"yes"` |
+| `answers.queue.choice` | `"billing"` |
+| `answers.queue.probabilities.billing` | `1.0` |
+| `answers.urgency.score` | `2.0` |
+| `answers.urgency.level` | `"high"` |
+
+A score is fractional on purpose. `1.4` on a three-level scale means the model put most of its weight on the middle level and some on the top one; `level` is the nearest level's name.
+
+### Refusals
+
+A provider can decline to answer one question while answering the rest. OpenAI does this for content its safety system blocks. That answer is `{ refused = true }` with no numbers, and its `verdict` is `"unsure"` when the question declares a threshold.
+
+Check `refused` before reading numbers from a question that might be refused:
+
+```lua
+local tone = answers.tone
+if tone.refused then
+    return { route = "person" }
+end
+```
+
+A question with a threshold needs no special case, because a refusal lands in the same `"unsure"` branch as a low-confidence answer.
+
+## Thresholds and Verdicts
+
+A threshold turns a number into a three-way verdict, so the uncertain middle is explicit instead of silently rounding to yes or no.
+
+| Question | Threshold | `verdict` |
+| --- | --- | --- |
+| `yes_no` | `yes_above`, `no_below` | `"yes"` at or above `yes_above`, `"no"` at or below `no_below`, otherwise `"unsure"` |
+| `choice` | `unsure_below` | the chosen option, or `"unsure"` when `confidence` is below the threshold |
+| `score` | `unsure_below` | the level name, or `"unsure"` when `confidence` is below the threshold |
+
+A yes or no question can declare one threshold instead of two, and then its verdict has two values instead of three:
+
+| Declared | Possible verdicts |
+| --- | --- |
+| `yes_above` and `no_below` | `"yes"`, `"no"`, `"unsure"` |
+| only `yes_above` | `"yes"`, `"unsure"` |
+| only `no_below` | `"no"`, `"unsure"` |
+| neither | no `verdict` field |
+
+A question with no threshold has no `verdict` field; compare its numbers yourself.
+
+Treat `"unsure"` as its own branch. The usual thing to do with it is ask a person:
+
+```lua
+if answers.safe_to_send.verdict == "yes" then
+    send_reply({ body = draft })
+elseif answers.safe_to_send.verdict == "unsure" then
+    if Human.approve({ message = "Send this reply?", artifact = draft }) then
+        send_reply({ body = draft })
+    end
+end
+```
+
+Choose thresholds from data, not by feel: run the decision over labelled examples and pick the point where the error rate is acceptable.
+
+::: {.callout-warning}
+## Thresholds belong to one model version
+
+A threshold is tuned against one model's calibration. Pin a dated model version in the block for anything in production, and re-check the thresholds when you change `model`. A moving alias such as `jev-latest` can change the model under a threshold you tuned for its predecessor.
+:::
+
+## Evidence
+
+The first value of a call is the evidence. It takes three shapes.
+
+A string:
+
+```lua
+triage("I was charged twice.")
+```
+
+A table of named parts, which is sent as structured data so the model sees which part is which:
+
+```lua
+triage({ message = input.message, account = { plan = "pro" } })
+```
+
+A conversation, which is sent as a message history:
+
+```lua
+triage({
+    { role = "user", content = "I have a question about my bill." },
+    { role = "assistant", content = "Of course. What would you like to know?" },
+    { role = "user", content = "Why was I charged twice?" },
+})
+```
+
+Empty evidence is an error: the call fails before anything is sent.
+
+Evidence goes to the provider and nowhere else. It is not written to the checkpoint, the policy history or the run log. Only answers and usage are kept.
+
+## Questions Added at Run Time
+
+Some checks are only known when the procedure runs: the rules for one customer, the clauses of one contract. Add them in the second value of the call. This is `examples/76-decision-run-time-questions.tac`:
+
+```lua {file="code/chapter-31/76-decision-run-time-questions.tac" show-path="true"}
+```
+
+The call answers the block's question (`tone`) and the two added ones together, which is why `last_call().question_count` is 3. Three rules apply to added questions:
+
+- An added question cannot reuse a declared name.
+- A mock must answer the added questions too, because a mock answers every question the call asks.
+- Added questions are not known to policy, so a rule cannot refer to them and their answers are not recorded. Declare a question in the block when a rule depends on it.
+
+When a call has more questions than the provider takes in one request, Tactus splits it into several requests and merges the answers. OpenAI takes 400 questions per request; Typesafe has no fixed limit. The procedure sees one result either way, and `last_call().request_count` says how many requests were sent.
+
+## Facts About the Last Call
+
+`<decision>.last_call()` returns a table describing the most recent call, or nil before the first call.
+
+| Field | Example | Meaning |
+| --- | --- | --- |
+| `provider` | `"typesafe"` | The provider that was asked |
+| `model` | `"jev-1.14.0"` | The version that answered |
+| `question_count` | `3` | Declared plus added questions |
+| `request_count` | `1` | Requests sent, more than 1 when the call was split |
+| `duration_ms` | `412.7` | How long the call took |
+| `usage.input_tokens` | `405` | Tokens sent |
+| `usage.output_tokens` | `72` | Tokens returned |
+| `usage.cached_input_tokens` | `0` | Cached input tokens |
+
+`model` is the version that actually answered, which matters when the block names a moving alias such as `jev-latest`. Return it or log it with the procedure's output, so a result can be traced to the model version that produced it.
+
+`last_call()` reports token usage and does not compute a price (see [Not Yet Available](#not-yet-available)).
+
+## Providers
+
+| | Typesafe (Jev) | OpenAI Decisions |
+| --- | --- | --- |
+| `provider` | `"typesafe"` | `"openai"` |
+| Models | `jev-latest`, dated versions such as `jev-1.14.0` | `gpt-6-luna` |
+| Key | `TYPESAFE_API_KEY` | `OPENAI_API_KEY` |
+| `yes_no`, `choice`, `score` | yes | yes |
+| Questions per request | no fixed limit | 400 (Tactus splits larger calls) |
+| Refuses single questions | no | yes |
+| `provider_options` | `long_context = true` | `prompt_cache_key`, `prompt_cache_options` |
+
+Both columns were checked against the real services with the same procedure, and both return the same answer fields.
+
+`provider_options` passes a provider's own settings through without making the block vendor-specific. An option the chosen provider does not use is ignored with a warning, so a block can carry options for both:
+
+```lua
+reply_check = Decision {
+    provider = "typesafe",
+    model = "jev-1.14.0",
+    provider_options = {
+        long_context = true,
+        prompt_cache_key = "reply-check",
+    },
+    questions = {
+        safe_to_send = question.yes_no { "The reply is safe to send.", yes_above = 0.85 },
+    }
+}
+```
+
+`long_context = true` allows evidence past Jev's normal length, at the provider's higher price.
+
+The Tactus names differ from the providers' own on purpose, so a procedure reads the same on either: Jev calls a yes or no question a "noul" and OpenAI calls it a "predicate"; Tactus calls it `yes_no`.
+
+## Configuration
+
+Keys are read from the environment, from a `.env` file next to the procedure, or from `.tactus/config.yml`:
+
+```yaml
+typesafe:
+  api_key: "..."
+openai:
+  api_key: "..."
+
+default_decision_provider: typesafe
+default_decision_model: jev-1.14.0
+```
+
+| Setting | Environment variable | `.tactus/config.yml` |
+| --- | --- | --- |
+| Typesafe key | `TYPESAFE_API_KEY` | `typesafe.api_key` |
+| OpenAI key | `OPENAI_API_KEY` | `openai.api_key` |
+| Default provider | `DEFAULT_DECISION_PROVIDER` | `default_decision_provider` |
+| Default model | `DEFAULT_DECISION_MODEL` | `default_decision_model` |
+
+With the two defaults set, a block can leave out `provider` and `model`. That suits a team that wants one place to move every decision to a new model version, and it is the opposite of pinning in the block: use the block for a decision whose thresholds you tuned, and the default for the rest.
+
+A call with no key fails with a message that names the variable to set. See [Multi-Provider Configuration](17-multi-provider-config.qmd) for the rest of the configuration file.
+
+## Testing with Mocks
+
+`tactus test --mock` never contacts a provider. Give each decision its answers in `Mocks`, by question name:
+
+```lua
+Mocks {
+    triage = {
+        returns = { wants_refund = 0.93, queue = "billing", urgency = "high" }
+    }
+}
+```
+
+### Short Forms and Table Forms
+
+A mocked value is the short form of an answer. Tactus fills in the rest and applies the declared thresholds, so `verdict` is computed the same way as for a real answer.
+
+| Question | Short form | Example |
+| --- | --- | --- |
+| `yes_no` | A probability, or `true` / `false` | `wants_refund = 0.93` |
+| `choice` | An option name | `queue = "billing"` |
+| `score` | A level name, or a number | `urgency = "high"` |
+
+Use a table when a test needs a specific field:
+
+```lua
+Mocks {
+    triage = {
+        returns = {
+            wants_refund = 0.93,
+            queue = { refused = true },
+            urgency = { score = 1.4, confidence = 0.2 },
+        }
+    }
+}
+```
+
+A mock must answer every question the call asks, and only those. A decision with no mock fails in mock mode with a message showing what to add.
+
+### Answers That Depend on the Evidence
+
+`conditional` picks answers by matching the evidence. `returns` is the fallback when no condition matches:
+
+```lua
+Mocks {
+    reply_check = {
+        conditional = {
+            { when = { evidence = "contains: guarantee" }, returns = { safe_to_send = 0.05 } },
+        },
+        returns = { safe_to_send = 0.97 },
+    }
+}
+```
+
+### Scenario Steps
+
+A scenario can set answers for itself, and check what was asked and answered:
+
+```gherkin
+Scenario: An unsure check is not a pass
+  Given the procedure has started
+  And the decision "reply_check" answers "safe_to_send" with 0.6
+  And the input draft_reply is "Thanks."
+  When the procedure runs
+  Then the decision "reply_check" should be asked exactly 1 time
+  And the answer "safe_to_send" of decision "reply_check" should be "unsure"
+  And the output sent should be false
+```
+
+| Step | Meaning |
+| --- | --- |
+| `Given the decision "D" answers "Q" with V` | This scenario's answer for one question, over the mock's |
+| `Then the decision "D" should be asked exactly N times` | How many calls were made |
+| `Then the decision "D" should not be asked` | No call was made |
+| `Then the answer "Q" of decision "D" should be V` | With a string: the verdict, choice or level. With a number: the probability or score |
+
+The `Given` step replaces one question's answer and leaves the mock's other answers in place, so a scenario states only the answer it is about. Test each verdict of each question a branch depends on, and the `"unsure"` branch in particular, since it is the one a happy-path mock never reaches.
+
+### `tactus run` and Declared Mocks
+
+`tactus run` also uses a decision's mock when the file declares one, like any other mock. The tell is `last_call().model == "mock"` and zero tokens. To ask the real provider from a file that declares a mock:
+
+```bash
+tactus run procedure.tac --real triage
+tactus run procedure.tac --real-all
+```
+
+`--real triage` asks the provider for that one decision and leaves other mocks in place. `--real-all` turns every mock off.
+
+::: {.callout-note}
+## What a mock does not test
+
+Mocks test your procedure's logic around the answers. They do not test the questions. To see how a real model answers your questions, run the procedure with a key.
+:::
+
+## Policy
+
+Every `Decision` is a policy action named after it, in the groups `Tactus::Action::"Decision"` and `Tactus::Action::"Model"`. Two things follow. [Policy](26-policy.qmd) is the full guide to rules; this section covers what is particular to decisions.
+
+### Allowing or Forbidding the Question
+
+A rule on the group covers every decision; a rule on the name covers one.
+
+```
+@id("no_decisions_after_escalation")
+forbid (principal, action in Tactus::Action::"Decision", resource)
+when temporal { formerly within 1h Tactus::Action::"escalate"::response{} };
+```
+
+A rule on the `"Model"` group, such as an operator's limit on model providers, applies to decisions as well as agents.
+
+The request carries `provider`, `model` and `question_count` as its input. A rule that reads them names the decision:
+
+```
+@id("intake_on_the_approved_model")
+forbid (principal, action == Tactus::Action::"intake", resource)
+unless { context.input.provider == "typesafe" && context.input.model like "jev-1.*" };
+```
+
+### Requiring the Answer
+
+Policy records the answers, and rules can require them. This is the main use: an action that is only allowed after a decision passed. This is `examples/75-decision-guards-an-action.tac`:
+
+```lua {file="code/chapter-31/75-decision-guards-an-action.tac" show-path="true"}
+```
+
+With the rule `send_only_after_a_passed_check`, `send_reply` cannot run unless `reply_check` answered `safe_to_send` with the verdict `"yes"` in the last five minutes. It does not matter what the procedure's code does or what an agent decides: the runtime refuses the call. Notice that the procedure calls `send_reply` unconditionally and the specification still shows the unsafe reply was not sent. An unsure answer is not a pass.
+
+What is recorded for each declared question:
+
+| Question | Recorded under `output.<question>` |
+| --- | --- |
+| `yes_no` | `probability`, `verdict` |
+| `choice` | `choice`, `confidence`, `verdict` |
+| `score` | `score`, `level`, `confidence`, `verdict` |
+
+Four rules for writing a guard:
+
+- **Match `verdict`, `choice` and `level`.** Rules match recorded values by equality, and numbers are recorded to four decimal places, so a rule cannot say "probability above 0.85". The threshold does that job in the block, and the rule matches the verdict it produces.
+- **Declare thresholds on any question a rule depends on.** Without one there is no verdict to match.
+- **Declare the question in the block.** Questions added at call time are not recorded.
+- **Keep the window short.** The window is how long a passed check stays good. Five minutes covers the send that follows the check and little else.
+
+Evidence is never recorded.
+
+`tactus policy schema procedure.tac` prints each decision's action with its fields. For the file above it includes:
+
+```
+action "reply_check" in [Action::"Decision", Action::"Model"] appliesTo { principal: [Principal], resource: [Run], context: { input: { "model": String, "provider": String, "question_count": Long }, output?: { "safe_to_send": { "probability": decimal, "verdict": String } }, tactus: TactusContext, system: SystemContext } };
+```
+
+Specifications check the outcome with the policy steps, as the third scenario above does:
+
+```gherkin
+Then the send_reply action should be denied by policy rule "send_only_after_a_passed_check"
+And the reply_check action should be permitted by policy rule "baseline"
+```
+
+## Durability
+
+Each call is one checkpoint. The checkpoint holds the answers and the facts about the call, and never the evidence. When a run pauses (for a person, a timer or an event) and later resumes, the call returns the saved answers. The provider is not asked again, you are not charged again, and the answers cannot differ between the first run and its replay.
+
+`examples/77-decision-across-a-pause.tac` shows this. Its mock would answer 0.6 on a first ask and 0.99 on a second, so the verdict staying `"unsure"` after the resume shows the saved answer was used:
+
+```lua {file="code/chapter-31/77-decision-across-a-pause.tac" show-path="true"}
+```
+
+That property matters for the pattern in this chapter: the person who is asked about an unsure answer approves the answer the run actually got, and the resumed run acts on that same answer.
+
+A decision uses the same checkpoint as every other call, so the same holds on durable Lambda and AgentCore; the host needs the provider key in its environment, set the same way as the model key (see [Runtime Hosts](27-runtime-hosts.qmd)).
+
+::: {.callout-note}
+## What has been exercised
+
+Pause and resume with a decision has been exercised with the local runtime. A deployed Lambda or AgentCore run with a decision has not been exercised yet.
+:::
+
+## In the Docker Sandbox
+
+A sandboxed procedure holds no provider key. A decision asked inside the container is passed to the broker on the host, which adds the key and sends the request. The host only sends decision requests to the provider's own address, so a procedure cannot use this path to send the key anywhere else.
+
+Nothing changes in how the block is written or called.
+
+## Errors
+
+| Situation | What happens |
+| --- | --- |
+| A mistake in the block or a question | `tactus validate` and `tactus run` report it before anything runs |
+| No key for the provider | The call fails with a message naming the variable |
+| The provider rejects the request | The call fails at once with the provider's status and message |
+| The provider cannot be reached or times out | Tactus tries three times, then the call fails |
+| Policy forbids the call | The call fails with the rule's id, like any other denied action |
+| Empty evidence | The call fails before anything is sent |
+
+A failed call raises an error in procedure code. Catch it with `pcall` when the procedure should carry on, for example by sending the item to a person:
+
+```lua
+local asked, answers = pcall(reply_check, input.draft_reply)
+local verdict = asked and answers.safe_to_send.verdict or "unsure"
+```
+
+When the call fails, `answers` holds the error instead, such as `Denied by policy (author: no_decisions)`. Folding a failed call into `"unsure"` means one branch handles everything the model could not settle: a low-confidence answer, a refusal, and a provider that was down. It is safe only when the `"unsure"` branch is the cautious one.
+
+## Design Patterns
+
+### A Cheap Gate Before an Agent
+
+Many messages need no agent at all: thank-you notes, automatic replies, spam. A decision answers "does this need a reply?" in one small request, and the agent runs only when the answer is not a confident no.
+
+```lua {file="code/chapter-31/gate-before-an-agent.tac" show-path="true"}
+```
+
+Three choices in this file are worth copying:
+
+- **Only a confident "no" skips the agent.** An unsure answer goes to the agent, as the third scenario shows. The gate saves work on the clear cases and costs nothing on the rest.
+- **A failed decision does not stop the run.** `pcall` turns a failure into "let the agent handle it".
+- **The thresholds are not symmetric.** `no_below = 0.2` is strict because a wrong "no" drops a customer's message, while a wrong "yes" only costs an agent turn.
+
+This is also a good first step for an event handler in a short reactive run, to decide whether an incoming message needs an agent at all (see [Reactive Agents from Short Runs](29-reactive-agents.qmd)).
+
+### A Decision Guards an Action, and a Person Settles "Unsure"
+
+The guard rule in [Requiring the Answer](#requiring-the-answer) refuses everything that did not pass. In practice the unsure cases should go to a person instead of being dropped. Give each route its own action and its own rule: the automatic send requires a passed check, and the reviewed send requires an approval.
+
+```lua {file="code/chapter-31/guarded-send.tac" show-path="true"}
+```
+
+The procedure's branches and the policy's rules say the same thing twice, on purpose. The code decides which route a reply takes. The policy makes sure that a mistake in the code, or an agent given these tools later, cannot send an unchecked reply down either route. A reply the check failed outright is not sent and not offered to a person.
+
+### Pin a Dated Model
+
+Thresholds belong to a model version. The pattern that follows from that:
+
+1. Name a dated version in the block, such as `jev-1.14.0`, for every decision that has thresholds.
+2. Choose the thresholds by running the decision over labelled examples on that version.
+3. Return or log `last_call().model` with the result.
+4. When moving to a new version, re-run the labelled examples and adjust the thresholds in the same change that changes `model`.
+
+Use a moving alias such as `jev-latest` only where no threshold or policy rule depends on the answer.
+
+### One Request, Many Checks
+
+Questions about the same evidence belong in one `Decision`, because a call sends the evidence once with every question. Split decisions by evidence, not by topic: `triage` reads the customer's message and `reply_check` reads the draft reply, and each asks everything it needs about its own evidence.
+
+## Not Yet Available
+
+- Images in evidence and `question.box`.
+- Jev through OpenRouter as a third provider.
+- Using a decision model as the backend of `Classify`.
+- Cost in `last_call()`. Token usage is reported; a price is not computed.
+
+## Summary
+
+**Key takeaways:**
+
+- A `Decision` declares closed questions once, and one call returns one calibrated answer per question
+- `question.yes_no` returns a probability, `question.choice` one of 2 to 255 options, and `question.score` a position on a scale of 2 to 10 levels
+- Thresholds turn numbers into a verdict with an explicit `"unsure"`; a refusal is `"unsure"` too
+- The same block runs on Typesafe and OpenAI, and calls past a provider's per-request limit are split and merged
+- Every decision is a policy action whose answers are recorded, so a rule can require a passed check before another action
+- A call is one checkpoint that holds answers and usage and never the evidence, so a resumed run does not ask again
+
+**Best practices:**
+
+- Pin a dated model for any decision with thresholds, and re-check the thresholds when the model changes
+- Choose thresholds from labelled examples
+- Treat `"unsure"` as its own branch, and send it to a person or to the more careful path
+- Write policy rules against `verdict`, `choice` and `level`, on questions declared in the block
+- Test every verdict a branch depends on with the decision steps, then run with a key to test the questions themselves
